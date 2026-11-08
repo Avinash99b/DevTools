@@ -275,6 +275,21 @@ Possible upstream/paths for self-hosting are described in `DEPLOYMENT.md`.
 
 ---
 
+# AI Tools
+
+The web app includes an **OpenAI Playground** for connecting to any OpenAI-compatible
+endpoint. Besides streaming chat completions, it can test decision / Jev endpoints:
+
+* `POST /v1/systemone` — TypeSafe System One bodies (`state` + `noul` / `choice` / `score` / `box` questions).
+* `POST /v1/decisions` — OpenAI Decisions bodies (`input` + `predicate` / `choice` / `score` / `box` questions).
+
+Both decision modes work even when an endpoint does not expose `GET /models`: connect,
+type the decision model id (for example `typesafe/jev-1.14`), then send a single request.
+Answers are rendered as typed cards (probabilities, confidence, score legends, box edges,
+refusals) with a raw JSON view and request latency.
+
+---
+
 # Design Principles
 
 DevTools follows a few strict principles:

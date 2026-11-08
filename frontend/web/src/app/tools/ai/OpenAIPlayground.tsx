@@ -1,23 +1,29 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import type { CSSProperties, ReactNode } from "react";
 import { Link } from "react-router";
 import { marked } from "marked";
 import {
   ArrowLeft,
   Bot,
+  Braces,
   ChevronDown,
   ChevronUp,
   Gauge,
   Hash,
   ImagePlus,
   Layers,
+  ListChecks,
   Loader2,
   MessageSquare,
+  Play,
   Plus,
   RefreshCw,
   Save,
+  Scale,
   Send,
   Shield,
   SlidersHorizontal,
+  Sparkles,
   Square,
   Timer,
   Trash2,
@@ -130,6 +136,148 @@ interface BenchmarkResult {
   tokens: number;
   tps: number;
   source: "usage" | "chunks";
+}
+
+// ---------------------------------------------------------------------------
+// Decision surfaces (System One / OpenAI Decisions)
+//
+// Besides streaming chat completions an OpenAI-compatible gateway can expose
+// decision endpoints that answer typed questions about a piece of input and
+// return calibrated numbers instead of text. There are two request dialects,
+// both supported here:
+//   * POST <endpoint>/systemone — TypeSafe "System One": a `state` plus a map
+//     of `noul` / `choice` / `score` / `box` questions.
+//   * POST <endpoint>/decisions — OpenAI "Decisions": an `input` plus an array
+//     of `predicate` / `choice` / `score` / `box` questions.
+// Neither streams, so they are a single POST + JSON response.
+// ---------------------------------------------------------------------------
+type DecisionMode = "chat" | "systemone" | "decisions";
+type SystemOneQuestionType = "noul" | "choice" | "score" | "box";
+type DecisionsQuestionType = "predicate" | "choice" | "score" | "box";
+
+interface OptionRow {
+  id: string;
+  label: string;
+  description: string;
+}
+
+interface SystemOneQuestion {
+  id: string;
+  name: string;
+  type: SystemOneQuestionType;
+  instructions: string;
+  options: OptionRow[];
+  trueDescription: string;
+  falseDescription: string;
+}
+
+interface DecisionsQuestion {
+  id: string;
+  name: string;
+  type: DecisionsQuestionType;
+  instructions: string;
+  options: OptionRow[];
+}
+
+interface DecisionResult {
+  body: Record<string, unknown>;
+}
+
+function newOption(label = "", description = ""): OptionRow {
+  return { id: makeId(), label, description };
+}
+
+function defaultSystemOneOptions(type: SystemOneQuestionType): OptionRow[] {
+  if (type === "choice" || type === "score") return [newOption(), newOption()];
+  return [];
+}
+
+function defaultDecisionsOptions(type: DecisionsQuestionType): OptionRow[] {
+  if (type === "choice" || type === "score") return [newOption(), newOption()];
+  return [];
+}
+
+function newSystemOneQuestion(type: SystemOneQuestionType = "noul"): SystemOneQuestion {
+  return {
+    id: makeId(),
+    name: "",
+    type,
+    instructions: "",
+    options: defaultSystemOneOptions(type),
+    trueDescription: "",
+    falseDescription: "",
+  };
+}
+
+function newDecisionsQuestion(type: DecisionsQuestionType = "predicate"): DecisionsQuestion {
+  return { id: makeId(), name: "", type, instructions: "", options: defaultDecisionsOptions(type) };
+}
+
+/** OpenAI Decisions `choice.value` is a string or a boolean. Only the exact
+ *  tokens "true"/"false" become booleans; numeric-looking values stay strings
+ *  (the API does not accept numbers). */
+function parseChoiceValue(raw: string): string | boolean {
+  const trimmed = raw.trim();
+  if (trimmed === "true") return true;
+  if (trimmed === "false") return false;
+  return trimmed;
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
+}
+
+function asNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function formatScalar(value: unknown): string {
+  if (value === null || value === undefined) return "—";
+  if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") return String(value);
+  return JSON.stringify(value);
+}
+
+/** Turns a legend/probability label into a compact human string. TypeSafe can
+ *  echo a score level back as a `{ label, description }` object (or other
+ *  structured value), which `String(value)` would flatten to "[object Object]". */
+function legendLabel(value: unknown, fallback: string): string {
+  if (value === null || value === undefined) return fallback;
+  if (typeof value === "string") return value;
+  if (typeof value === "number" || typeof value === "boolean") return String(value);
+  const record = asRecord(value);
+  for (const key of ["label", "description", "what", "name", "text", "title"]) {
+    const candidate = record[key];
+    if (typeof candidate === "string" && candidate.trim()) return candidate;
+    if (typeof candidate === "number" || typeof candidate === "boolean") return String(candidate);
+  }
+  try {
+    const json = JSON.stringify(value);
+    return json && json !== "{}" && json !== "[]" ? json : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+/** Normalizes the two probability shapes into one ordered list. System One
+ *  sends a `{ label: probability }` map (with an optional `legend` for scores)
+ *  while OpenAI Decisions sends `[{ value | label, probability }]`. */
+function normalizeProbabilities(
+  probabilities: unknown,
+  legend?: unknown,
+): { label: string; value: number }[] {
+  if (Array.isArray(probabilities)) {
+    return probabilities.map((entry, index) => {
+      const record = asRecord(entry);
+      const label = legendLabel(record.label ?? record.value, String(index));
+      return { label, value: asNumber(record.probability) ?? 0 };
+    });
+  }
+  const record = asRecord(probabilities);
+  const legendRecord = asRecord(legend);
+  return Object.entries(record).map(([key, value]) => ({
+    label: legendLabel(legendRecord[key], key),
+    value: asNumber(value) ?? 0,
+  }));
 }
 
 // Cookie helpers remain only so we can migrate away from (and clean up) the
@@ -493,6 +641,457 @@ async function streamSSE(
       }
     }
   }
+}
+
+// Decision endpoints do not stream, so a single POST is enough. The 20s
+// connect timeout is too tight for model inference, but the abort-controller
+// style is mirrored so a stuck request can still be cancelled by the user.
+const DECISION_TIMEOUT_MS = 60_000;
+const MAX_SCORE_LEVELS = 10; // TypeSafe/OpenAI score levels are 2-10.
+const MAX_CHOICES = 255; // Choices/criteria entries are capped at 255.
+
+/** Pulls a human message out of an OpenAI-style or TypeSafe-style error body.
+ *  OpenAI uses `{ error: { message } }`; TypeSafe uses `{ detail: string }` or
+ *  `{ detail: [{ loc, msg | message }, ...] }`. */
+function extractApiError(parsed: unknown): string | null {
+  const record = asRecord(parsed);
+  const errorValue = record.error;
+  if (typeof errorValue === "string" && errorValue.trim()) return errorValue;
+  const errorMessage = asRecord(errorValue).message;
+  if (typeof errorMessage === "string" && errorMessage.trim()) return errorMessage;
+  const topLevelMessage = record.message;
+  if (typeof topLevelMessage === "string" && topLevelMessage.trim()) return topLevelMessage;
+  const detail = record.detail;
+  if (typeof detail === "string" && detail.trim()) return detail;
+  if (Array.isArray(detail)) {
+    const parts: string[] = [];
+    for (const item of detail) {
+      if (typeof item === "string" && item.trim()) {
+        parts.push(item);
+        continue;
+      }
+      const itemRecord = asRecord(item);
+      const message = itemRecord.msg ?? itemRecord.message;
+      if (typeof message === "string" && message.trim()) parts.push(message);
+    }
+    if (parts.length) return parts.join("; ");
+  }
+  return null;
+}
+
+async function postJson(
+  endpoint: string,
+  token: string,
+  path: string,
+  body: Record<string, unknown>,
+  signal: AbortSignal,
+  endpointHeaders?: CustomHeader[],
+  modelHeaders?: CustomHeader[],
+): Promise<Record<string, unknown>> {
+  const headers = combineHeaders(token, endpointHeaders || [], modelHeaders, {
+    "Content-Type": "application/json",
+  });
+  const res = await fetch(endpoint + path, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(body),
+    signal,
+  });
+
+  const text = await res.text();
+  if (!res.ok) {
+    let message = `Request failed (${res.status})`;
+    let parsed: unknown = null;
+    if (text.trim()) {
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = null;
+      }
+    }
+    const extracted = extractApiError(parsed);
+    if (extracted) {
+      message = extracted;
+    } else if (text.trim()) {
+      // Unknown error shape — surface a trimmed copy so the failure is visible.
+      message = `Request failed (${res.status}): ${text.slice(0, 300)}`;
+    }
+    throw new Error(message);
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new Error(`Endpoint returned a non-JSON response: ${text.slice(0, 300) || "(empty body)"}`);
+  }
+  // A decision response is always a JSON object; reject null, arrays and
+  // primitives here so the results view never reads fields off nothing.
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(
+      `Unexpected response body (expected a JSON object): ${text.slice(0, 300) || "(empty body)"}`,
+    );
+  }
+  return parsed as Record<string, unknown>;
+}
+
+// Ready-made ticket-triage samples so a working request is one click away.
+const SYSTEM_ONE_EXAMPLE_STATE =
+  "Hi, I was charged twice for my subscription this month (order #4411) and I want the duplicate charge refunded today. This is really frustrating — I have already emailed support twice.";
+
+function systemOneExample(): SystemOneQuestion[] {
+  const refund = newSystemOneQuestion("noul");
+  refund.name = "is_refund_request";
+  refund.instructions = "Is the customer asking for a refund?";
+  refund.trueDescription = "The customer wants money returned";
+  refund.falseDescription = "No request for money back";
+
+  const human = newSystemOneQuestion("choice");
+  human.name = "needs_human";
+  human.instructions = "Does this ticket need a human agent?";
+  human.options = [newOption("true", "Requires manual review"), newOption("false", "Can be handled automatically")];
+
+  const frustration = newSystemOneQuestion("score");
+  frustration.name = "frustration";
+  frustration.instructions = "How frustrated is the customer?";
+  frustration.options = [
+    newOption("calm", "Calm and factual"),
+    newOption("mildly annoyed", "Slight frustration"),
+    newOption("angry", "Clearly angry"),
+  ];
+
+  return [refund, human, frustration];
+}
+
+function decisionsExample(): DecisionsQuestion[] {
+  const refund = newDecisionsQuestion("predicate");
+  refund.name = "is_refund_request";
+  refund.instructions = "Is the customer asking for a refund?";
+
+  const human = newDecisionsQuestion("choice");
+  human.name = "needs_human";
+  human.instructions = "Does this ticket need a human agent?";
+  human.options = [newOption("true", "Requires manual review"), newOption("false", "Can be handled automatically")];
+
+  const frustration = newDecisionsQuestion("score");
+  frustration.name = "frustration";
+  frustration.instructions = "How frustrated is the customer?";
+  frustration.options = [
+    newOption("calm", "Calm and factual"),
+    newOption("mildly annoyed", "Slight frustration"),
+    newOption("angry", "Clearly angry"),
+  ];
+
+  return [refund, human, frustration];
+}
+
+function ProbabilityBar({ label, value }: { label: string; value: number }) {
+  const pct = Math.max(0, Math.min(1, value)) * 100;
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
+      <div style={{ display: "flex", justifyContent: "space-between", gap: "var(--dt-space-2)", fontSize: "var(--dt-text-xs)" }}>
+        <span style={{ color: "var(--dt-text-secondary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+          {label}
+        </span>
+        <span style={{ fontFamily: "var(--dt-font-mono)", color: "var(--dt-text-primary)", flexShrink: 0 }}>
+          {(value * 100).toFixed(1)}%
+        </span>
+      </div>
+      <div
+        style={{
+          height: 6,
+          backgroundColor: "var(--dt-bg-elevated)",
+          borderRadius: "var(--dt-radius-full)",
+          overflow: "hidden",
+        }}
+      >
+        <div style={{ width: `${pct}%`, height: "100%", backgroundColor: "var(--dt-accent-primary)" }} />
+      </div>
+    </div>
+  );
+}
+
+function ConfidenceRow({ confidence }: { confidence: number | null }) {
+  if (confidence === null) return null;
+  return (
+    <div style={{ display: "flex", justifyContent: "space-between", fontSize: "var(--dt-text-xs)" }}>
+      <span style={{ color: "var(--dt-text-tertiary)" }}>Confidence</span>
+      <span style={{ fontFamily: "var(--dt-font-mono)", color: "var(--dt-text-secondary)" }}>
+        {(confidence * 100).toFixed(1)}%
+      </span>
+    </div>
+  );
+}
+
+function AnswerCard({ name, answer }: { name: string; answer: Record<string, unknown> }) {
+  const type = typeof answer.type === "string" ? answer.type : "unknown";
+  const probabilities = normalizeProbabilities(answer.probabilities, answer.legend);
+  const confidence = asNumber(answer.confidence);
+  const box = asRecord(answer.box);
+  const noulProbability = asNumber(answer.noul) ?? asNumber(answer.probability);
+
+  let body: ReactNode;
+  if (type === "refusal") {
+    body = (
+      <div
+        style={{
+          padding: "var(--dt-space-2) var(--dt-space-3)",
+          backgroundColor: "rgba(239, 68, 68, 0.1)",
+          border: "1px solid var(--dt-accent-error)",
+          color: "var(--dt-accent-error)",
+          borderRadius: "var(--dt-radius-md)",
+          fontSize: "var(--dt-text-xs)",
+        }}
+      >
+        The model refused to answer this question.
+      </div>
+    );
+  } else if (type === "noul" || type === "predicate") {
+    body = (
+      <div style={{ display: "flex", flexDirection: "column", gap: "var(--dt-space-1)" }}>
+        <ProbabilityBar
+          label={type === "noul" ? "Probability of yes" : "Probability"}
+          value={noulProbability ?? 0}
+        />
+      </div>
+    );
+  } else if (type === "choice") {
+    body = (
+      <div style={{ display: "flex", flexDirection: "column", gap: "var(--dt-space-2)" }}>
+        <div style={{ fontSize: "var(--dt-text-sm)", color: "var(--dt-text-primary)" }}>
+          Selected: <strong style={{ fontFamily: "var(--dt-font-mono)" }}>{formatScalar(answer.choice)}</strong>
+        </div>
+        {probabilities.length > 0 && (
+          <div style={{ display: "flex", flexDirection: "column", gap: "var(--dt-space-2)" }}>
+            {probabilities.map((entry, index) => (
+              <ProbabilityBar key={`${entry.label}-${index}`} label={entry.label} value={entry.value} />
+            ))}
+          </div>
+        )}
+        <ConfidenceRow confidence={confidence} />
+      </div>
+    );
+  } else if (type === "score") {
+    body = (
+      <div style={{ display: "flex", flexDirection: "column", gap: "var(--dt-space-2)" }}>
+        <div style={{ fontSize: "var(--dt-text-sm)", color: "var(--dt-text-primary)" }}>
+          Score: <strong style={{ fontFamily: "var(--dt-font-mono)" }}>{formatScalar(answer.score)}</strong>
+        </div>
+        {probabilities.length > 0 && (
+          <div style={{ display: "flex", flexDirection: "column", gap: "var(--dt-space-2)" }}>
+            {probabilities.map((entry, index) => (
+              <ProbabilityBar key={`${entry.label}-${index}`} label={entry.label} value={entry.value} />
+            ))}
+          </div>
+        )}
+        <ConfidenceRow confidence={confidence} />
+        <details style={{ fontSize: "var(--dt-text-xs)" }}>
+          <summary style={{ cursor: "pointer", color: "var(--dt-text-tertiary)" }}>Raw distribution</summary>
+          <pre
+            style={{
+              margin: "var(--dt-space-2) 0 0",
+              padding: "var(--dt-space-2)",
+              overflowX: "auto",
+              backgroundColor: "var(--dt-bg-primary)",
+              borderRadius: "var(--dt-radius-sm)",
+              color: "var(--dt-text-secondary)",
+              fontFamily: "var(--dt-font-mono)",
+            }}
+          >
+            {JSON.stringify({ legend: answer.legend, probabilities: answer.probabilities }, null, 2)}
+          </pre>
+        </details>
+      </div>
+    );
+  } else if (type === "box") {
+    body = (
+      <div style={{ display: "flex", flexDirection: "column", gap: "var(--dt-space-2)" }}>
+        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "var(--dt-space-2)" }}>
+          {(["top", "bottom", "left", "right"] as const).map((edge) => (
+            <div
+              key={edge}
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                fontSize: "var(--dt-text-xs)",
+                padding: "var(--dt-space-1) var(--dt-space-2)",
+                backgroundColor: "var(--dt-bg-elevated)",
+                borderRadius: "var(--dt-radius-sm)",
+              }}
+            >
+              <span style={{ color: "var(--dt-text-tertiary)", textTransform: "capitalize" }}>{edge}</span>
+              <span style={{ fontFamily: "var(--dt-font-mono)", color: "var(--dt-text-primary)" }}>
+                {formatScalar(box[edge])}
+              </span>
+            </div>
+          ))}
+        </div>
+        <ConfidenceRow confidence={confidence} />
+      </div>
+    );
+  } else {
+    body = (
+      <pre
+        style={{
+          margin: 0,
+          padding: "var(--dt-space-2)",
+          overflowX: "auto",
+          fontSize: "var(--dt-text-xs)",
+          fontFamily: "var(--dt-font-mono)",
+          color: "var(--dt-text-secondary)",
+          backgroundColor: "var(--dt-bg-primary)",
+          borderRadius: "var(--dt-radius-sm)",
+        }}
+      >
+        {JSON.stringify(answer, null, 2)}
+      </pre>
+    );
+  }
+
+  return (
+    <div
+      style={{
+        display: "flex",
+        flexDirection: "column",
+        gap: "var(--dt-space-2)",
+        padding: "var(--dt-space-3)",
+        backgroundColor: "var(--dt-bg-tertiary)",
+        border: "1px solid var(--dt-border-primary)",
+        borderRadius: "var(--dt-radius-md)",
+      }}
+    >
+      <div style={{ display: "flex", alignItems: "center", gap: "var(--dt-space-2)", flexWrap: "wrap" }}>
+        <span style={{ fontFamily: "var(--dt-font-mono)", fontSize: "var(--dt-text-sm)", fontWeight: "var(--dt-font-semibold)", color: "var(--dt-text-primary)", wordBreak: "break-all" }}>
+          {name}
+        </span>
+        <span
+          style={{
+            fontSize: "11px",
+            padding: "1px 6px",
+            borderRadius: "var(--dt-radius-full)",
+            backgroundColor: "var(--dt-bg-elevated)",
+            color: "var(--dt-text-tertiary)",
+            fontFamily: "var(--dt-font-mono)",
+          }}
+        >
+          {type}
+        </span>
+      </div>
+      {body}
+    </div>
+  );
+}
+
+/** Editable rows of { label, description } used by choice criteria/choices and
+ *  score levels on both decision surfaces. */
+function OptionRowsEditor({
+  options,
+  labelPlaceholder,
+  descriptionPlaceholder,
+  addLabel,
+  isMobile,
+  onChange,
+  onAdd,
+  onRemove,
+}: {
+  options: OptionRow[];
+  labelPlaceholder: string;
+  descriptionPlaceholder: string;
+  addLabel: string;
+  isMobile: boolean;
+  onChange: (id: string, patch: Partial<OptionRow>) => void;
+  onAdd: () => void;
+  onRemove: (id: string) => void;
+}) {
+  const inputStyle: CSSProperties = {
+    minWidth: 0,
+    minHeight: isMobile ? "44px" : "36px",
+    padding: "var(--dt-space-1) var(--dt-space-2)",
+    backgroundColor: "var(--dt-bg-secondary)",
+    border: "1px solid var(--dt-border-primary)",
+    borderRadius: "var(--dt-radius-sm)",
+    color: "var(--dt-text-primary)",
+    fontSize: isMobile ? "16px" : "var(--dt-text-xs)",
+    fontFamily: "var(--dt-font-mono)",
+    outline: "none",
+  };
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: "var(--dt-space-2)" }}>
+      {options.map((option) => (
+        <div
+          key={option.id}
+          style={{
+            display: "flex",
+            gap: "var(--dt-space-2)",
+            alignItems: "flex-start",
+            flexWrap: isMobile ? "wrap" : "nowrap",
+          }}
+        >
+          <input
+            type="text"
+            value={option.label}
+            onChange={(e) => onChange(option.id, { label: e.target.value })}
+            placeholder={labelPlaceholder}
+            aria-label={labelPlaceholder}
+            spellCheck={false}
+            autoComplete="off"
+            style={{ ...inputStyle, flex: isMobile ? "1 1 100%" : 1 }}
+          />
+          <input
+            type="text"
+            value={option.description}
+            onChange={(e) => onChange(option.id, { description: e.target.value })}
+            placeholder={descriptionPlaceholder}
+            aria-label={descriptionPlaceholder}
+            spellCheck={false}
+            autoComplete="off"
+            style={{ ...inputStyle, flex: isMobile ? "1 1 100%" : 2 }}
+          />
+          <button
+            type="button"
+            onClick={() => onRemove(option.id)}
+            title="Remove option"
+            aria-label="Remove option"
+            style={{
+              minWidth: isMobile ? "44px" : "34px",
+              minHeight: isMobile ? "44px" : "34px",
+              display: "inline-flex",
+              alignItems: "center",
+              justifyContent: "center",
+              backgroundColor: "transparent",
+              border: "1px solid var(--dt-border-primary)",
+              borderRadius: "var(--dt-radius-sm)",
+              color: "var(--dt-text-tertiary)",
+              cursor: "pointer",
+              flexShrink: 0,
+            }}
+          >
+            <Trash2 size={13} />
+          </button>
+        </div>
+      ))}
+      <button
+        type="button"
+        onClick={onAdd}
+        style={{
+          alignSelf: "flex-start",
+          display: "inline-flex",
+          alignItems: "center",
+          gap: "var(--dt-space-1)",
+          minHeight: isMobile ? "44px" : "32px",
+          padding: "0 var(--dt-space-3)",
+          backgroundColor: "var(--dt-bg-tertiary)",
+          border: "1px dashed var(--dt-border-secondary)",
+          borderRadius: "var(--dt-radius-md)",
+          color: "var(--dt-text-secondary)",
+          fontSize: "var(--dt-text-xs)",
+          cursor: "pointer",
+        }}
+      >
+        <Plus size={13} /> {addLabel}
+      </button>
+    </div>
+  );
 }
 
 function MarkdownContent({ content }: { content: string }) {
@@ -868,6 +1467,19 @@ function OpenAIPlayground() {
   const [benchmarkPrompt, setBenchmarkPrompt] = useState("");
   const [benchmarkOutput, setBenchmarkOutput] = useState("");
 
+  // Decision-surface ("System One" / "OpenAI Decisions") playground state.
+  const [mode, setMode] = useState<DecisionMode>("chat");
+  const [soState, setSoState] = useState("");
+  const [soStateIsJson, setSoStateIsJson] = useState(false);
+  const [soQuestions, setSoQuestions] = useState<SystemOneQuestion[]>(() => [newSystemOneQuestion()]);
+  const [decInput, setDecInput] = useState("");
+  const [decSafetyId, setDecSafetyId] = useState("");
+  const [decQuestions, setDecQuestions] = useState<DecisionsQuestion[]>(() => [newDecisionsQuestion()]);
+  const [decisionRunning, setDecisionRunning] = useState(false);
+  const [decisionResult, setDecisionResult] = useState<DecisionResult | null>(null);
+  const [decisionLatencyMs, setDecisionLatencyMs] = useState<number | null>(null);
+  const [showRawResponse, setShowRawResponse] = useState(false);
+
   const abortRef = useRef<AbortController | null>(null);
   const benchmarkAbortRef = useRef<AbortController | null>(null);
   const benchmarkOutputRef = useRef("");
@@ -881,6 +1493,10 @@ function OpenAIPlayground() {
   const streamFrameRef = useRef<number | null>(null);
   const benchmarkFrameRef = useRef<number | null>(null);
   const focusRevealTimerRef = useRef<number | null>(null);
+  const decisionAbortRef = useRef<AbortController | null>(null);
+  // Read by connectWith so a decision-mode connect can tolerate a missing
+  // /models list without threading the mode through every call site.
+  const modeRef = useRef<DecisionMode>("chat");
   const [credentialsStored, setCredentialsStored] = useState(() =>
     Boolean(
       initialCredentials.endpoint.trim() ||
@@ -905,6 +1521,10 @@ function OpenAIPlayground() {
   useEffect(() => {
     credentialsRef.current = { endpoint, token, endpointHeaders, modelHeadersMap };
   }, [endpoint, token, endpointHeaders, modelHeadersMap]);
+
+  useEffect(() => {
+    modeRef.current = mode;
+  }, [mode]);
 
   /**
    * Writes the current credentials to localStorage. Called when a field is
@@ -979,6 +1599,9 @@ function OpenAIPlayground() {
       if (event.key === null) {
         connectEpochRef.current += 1;
         lastConnectedRef.current = null;
+        decisionAbortRef.current?.abort();
+        decisionAbortRef.current = null;
+        setDecisionRunning(false);
         setEndpoint("");
         setToken("");
         setEndpointHeaders([]);
@@ -1022,6 +1645,9 @@ function OpenAIPlayground() {
         connectAbortRef.current?.abort();
         connectAbortRef.current = null;
         lastConnectedRef.current = null;
+        decisionAbortRef.current?.abort();
+        decisionAbortRef.current = null;
+        setDecisionRunning(false);
         setConnectedEndpoint("");
         setConnectedToken("");
         setConnectedEndpointHeaders([]);
@@ -1123,6 +1749,29 @@ function OpenAIPlayground() {
       );
     } catch (e: unknown) {
       if (isStale()) return;
+      const aborted = e instanceof Error && e.name === "AbortError";
+      // Decision endpoints can answer /systemone and /decisions without ever
+      // exposing GET /models, so a failed model listing must not block them:
+      // keep the credentials live and let the user type the model id. Chat mode
+      // still surfaces the error exactly as before.
+      if (!aborted && modeRef.current !== "chat") {
+        lastConnectedRef.current = { endpoint: cleanEp, token: cleanTk, headers: epHeaders };
+        setModels([]);
+        setConnectedEndpoint(cleanEp);
+        setConnectedToken(cleanTk);
+        setConnectedEndpointHeaders(epHeaders);
+        credentialsRef.current = { ...credentialsRef.current, endpoint: cleanEp, token: cleanTk };
+        const saved = commitCredentials();
+        setStatus("connected");
+        setStatusMessage("Connected — model list unavailable; type the decision model id to run a request.");
+        setError("");
+        setNotice(
+          saved
+            ? "Connected. This endpoint did not return a model list; enter the model id manually."
+            : "Connected, but credentials could not be saved — browser storage is unavailable or full.",
+        );
+        return;
+      }
       // Any settled attempt leaves no live connection, so the UI cannot keep
       // sending to a stale endpoint while showing a failed connect.
       lastConnectedRef.current = null;
@@ -1130,7 +1779,7 @@ function OpenAIPlayground() {
       setConnectedToken("");
       setStatus("error");
       setStatusMessage(
-        e instanceof Error && e.name === "AbortError" && timedOut
+        aborted && timedOut
           ? `Connection timed out after ${CONNECT_TIMEOUT_MS / 1000}s. Check the endpoint URL and try again.`
           : getErrorMessage(e),
       );
@@ -1189,6 +1838,9 @@ function OpenAIPlayground() {
   function removeCredentials() {
     abortRef.current?.abort();
     benchmarkAbortRef.current?.abort();
+    decisionAbortRef.current?.abort();
+    decisionAbortRef.current = null;
+    setDecisionRunning(false);
     // Invalidate and cancel any in-flight connect so it cannot write the
     // just-removed credentials back into storage.
     connectEpochRef.current += 1;
@@ -1583,6 +2235,469 @@ function OpenAIPlayground() {
     benchmarkAbortRef.current?.abort();
   }
 
+  // -------------------------------------------------------------------------
+  // Decision-surface handlers
+  // -------------------------------------------------------------------------
+
+  function switchMode(next: DecisionMode) {
+    if (next === mode) return;
+    decisionAbortRef.current?.abort();
+    decisionAbortRef.current = null;
+    setDecisionRunning(false);
+    modeRef.current = next;
+    setMode(next);
+    setError("");
+    setNotice("");
+    setDecisionResult(null);
+    setDecisionLatencyMs(null);
+    setShowRawResponse(false);
+    // Prefill the model id from the discovered list when one is available; the
+    // field is free text, so a gateway without /models still works.
+    if (next !== "chat" && !selectedModel.trim() && models.length > 0) {
+      setSelectedModel(models[0].id);
+    }
+  }
+
+  function addSoQuestion() {
+    setSoQuestions((prev) => [...prev, newSystemOneQuestion()]);
+  }
+  function removeSoQuestion(id: string) {
+    setSoQuestions((prev) => prev.filter((q) => q.id !== id));
+  }
+  function patchSoQuestion(id: string, patch: Partial<SystemOneQuestion>) {
+    setSoQuestions((prev) => prev.map((q) => (q.id === id ? { ...q, ...patch } : q)));
+  }
+  function changeSoQuestionType(id: string, type: SystemOneQuestionType) {
+    setSoQuestions((prev) =>
+      prev.map((q) => {
+        if (q.id !== id) return q;
+        const needsOptions = type === "choice" || type === "score";
+        const options = needsOptions && q.options.length < 2 ? defaultSystemOneOptions(type) : q.options;
+        return { ...q, type, options };
+      }),
+    );
+  }
+  function patchSoOption(questionId: string, optionId: string, patch: Partial<OptionRow>) {
+    setSoQuestions((prev) =>
+      prev.map((q) =>
+        q.id === questionId
+          ? { ...q, options: q.options.map((o) => (o.id === optionId ? { ...o, ...patch } : o)) }
+          : q,
+      ),
+    );
+  }
+  function addSoOption(questionId: string) {
+    setSoQuestions((prev) =>
+      prev.map((q) => (q.id === questionId ? { ...q, options: [...q.options, newOption()] } : q)),
+    );
+  }
+  function removeSoOption(questionId: string, optionId: string) {
+    setSoQuestions((prev) =>
+      prev.map((q) =>
+        q.id === questionId ? { ...q, options: q.options.filter((o) => o.id !== optionId) } : q,
+      ),
+    );
+  }
+
+  function addDecQuestion() {
+    setDecQuestions((prev) => [...prev, newDecisionsQuestion()]);
+  }
+  function removeDecQuestion(id: string) {
+    setDecQuestions((prev) => prev.filter((q) => q.id !== id));
+  }
+  function patchDecQuestion(id: string, patch: Partial<DecisionsQuestion>) {
+    setDecQuestions((prev) => prev.map((q) => (q.id === id ? { ...q, ...patch } : q)));
+  }
+  function changeDecQuestionType(id: string, type: DecisionsQuestionType) {
+    setDecQuestions((prev) =>
+      prev.map((q) => {
+        if (q.id !== id) return q;
+        const needsOptions = type === "choice" || type === "score";
+        const options = needsOptions && q.options.length < 2 ? defaultDecisionsOptions(type) : q.options;
+        return { ...q, type, options };
+      }),
+    );
+  }
+  function patchDecOption(questionId: string, optionId: string, patch: Partial<OptionRow>) {
+    setDecQuestions((prev) =>
+      prev.map((q) =>
+        q.id === questionId
+          ? { ...q, options: q.options.map((o) => (o.id === optionId ? { ...o, ...patch } : o)) }
+          : q,
+      ),
+    );
+  }
+  function addDecOption(questionId: string) {
+    setDecQuestions((prev) =>
+      prev.map((q) => (q.id === questionId ? { ...q, options: [...q.options, newOption()] } : q)),
+    );
+  }
+  function removeDecOption(questionId: string, optionId: string) {
+    setDecQuestions((prev) =>
+      prev.map((q) =>
+        q.id === questionId ? { ...q, options: q.options.filter((o) => o.id !== optionId) } : q,
+      ),
+    );
+  }
+
+  function loadSystemOneExample() {
+    setSoState(SYSTEM_ONE_EXAMPLE_STATE);
+    setSoStateIsJson(false);
+    setSoQuestions(systemOneExample());
+    setDecisionResult(null);
+    setDecisionLatencyMs(null);
+    setError("");
+    // Give the sample a plausible model id when the field is still blank; the
+    // input stays editable for gateways that use a different id.
+    if (!selectedModel.trim()) setSelectedModel("typesafe/jev-1.14");
+    setNotice("Loaded the System One example request.");
+  }
+
+  function loadDecisionsExample() {
+    setDecInput(SYSTEM_ONE_EXAMPLE_STATE);
+    setDecSafetyId("user-1234");
+    setDecQuestions(decisionsExample());
+    setDecisionResult(null);
+    setDecisionLatencyMs(null);
+    setError("");
+    if (!selectedModel.trim()) setSelectedModel("typesafe/jev-1.14");
+    setNotice("Loaded the Decisions example request.");
+  }
+
+  function validateSystemOneRequest(): string | null {
+    if (!selectedModel.trim()) return "Enter a model id (for example typesafe/jev-1.14).";
+    if (!soState.trim()) return "Enter the state to evaluate.";
+    if (soStateIsJson) {
+      let parsedState: unknown;
+      try {
+        parsedState = JSON.parse(soState);
+      } catch {
+        return "“State is JSON” is on but the state is not valid JSON.";
+      }
+      if (parsedState === null || typeof parsedState !== "object") {
+        return "JSON state must be an object or array. Turn off “State is JSON” to send it as plain text.";
+      }
+    }
+    if (soQuestions.length === 0) return "Add at least one question.";
+    const seen = new Set<string>();
+    for (const q of soQuestions) {
+      const name = q.name.trim();
+      if (!name) return "Every question needs a name.";
+      if (seen.has(name)) return `Duplicate question name "${name}". Names must be unique.`;
+      seen.add(name);
+      if (!q.instructions.trim()) return `Question "${name}" needs instructions.`;
+      const filled = q.options.filter((o) => o.label.trim());
+      if (q.type === "choice") {
+        if (filled.length < 2) return `Choice question "${name}" needs at least two options.`;
+        if (filled.length > MAX_CHOICES) return `Choice question "${name}" supports at most ${MAX_CHOICES} options.`;
+      }
+      if (q.type === "score") {
+        if (filled.length < 2) return `Score question "${name}" needs at least two levels.`;
+        if (filled.length > MAX_SCORE_LEVELS) return `Score question "${name}" supports at most ${MAX_SCORE_LEVELS} levels (lowest to highest).`;
+      }
+    }
+    return null;
+  }
+
+  function validateDecisionsRequest(): string | null {
+    if (!selectedModel.trim()) return "Enter a model id (for example typesafe/jev-1.14).";
+    if (!decInput.trim()) return "Enter the input to evaluate.";
+    if (decQuestions.length === 0) return "Add at least one question.";
+    const seen = new Set<string>();
+    for (const q of decQuestions) {
+      const name = q.name.trim();
+      if (!name) return "Every question needs a name.";
+      if (seen.has(name)) return `Duplicate question name "${name}". Names must be unique.`;
+      seen.add(name);
+      if (!q.instructions.trim()) return `Question "${name}" needs instructions.`;
+      const filled = q.options.filter((o) => o.label.trim());
+      if (q.type === "choice") {
+        if (filled.length < 2) return `Choice question "${name}" needs at least two choices.`;
+        if (filled.length > MAX_CHOICES) return `Choice question "${name}" supports at most ${MAX_CHOICES} choices.`;
+        const values = new Set<string>();
+        for (const option of filled) {
+          const value = String(parseChoiceValue(option.label));
+          if (values.has(value)) return `Choice question "${name}" has duplicate value "${option.label.trim()}". Choice values must be unique.`;
+          values.add(value);
+        }
+      }
+      if (q.type === "score") {
+        if (filled.length < 2) return `Score question "${name}" needs at least two levels.`;
+        if (filled.length > MAX_SCORE_LEVELS) return `Score question "${name}" supports at most ${MAX_SCORE_LEVELS} levels (lowest to highest).`;
+      }
+    }
+    return null;
+  }
+
+  function buildSystemOneBody(): Record<string, unknown> {
+    const questions: Record<string, unknown> = {};
+    for (const q of soQuestions) {
+      const entry: Record<string, unknown> = { type: q.type, instructions: q.instructions.trim() };
+      if (q.type === "choice") {
+        const criteria: Record<string, string> = {};
+        for (const option of q.options) {
+          if (option.label.trim()) criteria[option.label.trim()] = option.description;
+        }
+        entry.criteria = criteria;
+      } else if (q.type === "score") {
+        entry.criteria = q.options
+          .filter((option) => option.label.trim())
+          .map((option) =>
+            option.description.trim()
+              ? { label: option.label.trim(), description: option.description.trim() }
+              : option.label.trim(),
+          );
+      } else if (q.type === "noul") {
+        const criteria: Record<string, string> = {};
+        if (q.trueDescription.trim()) criteria.true = q.trueDescription.trim();
+        if (q.falseDescription.trim()) criteria.false = q.falseDescription.trim();
+        if (Object.keys(criteria).length > 0) entry.criteria = criteria;
+      }
+      questions[q.name.trim()] = entry;
+    }
+    return {
+      model: selectedModel.trim(),
+      state: soStateIsJson ? JSON.parse(soState) : soState,
+      questions,
+    };
+  }
+
+  function buildDecisionsBody(): Record<string, unknown> {
+    const questions = decQuestions.map((q) => {
+      const entry: Record<string, unknown> = {
+        type: q.type,
+        name: q.name.trim(),
+        instructions: q.instructions.trim(),
+      };
+      if (q.type === "choice") {
+        entry.choices = q.options
+          .filter((option) => option.label.trim())
+          .map((option) =>
+            option.description.trim()
+              ? { value: parseChoiceValue(option.label), description: option.description.trim() }
+              : { value: parseChoiceValue(option.label) },
+          );
+      } else if (q.type === "score") {
+        entry.levels = q.options
+          .filter((option) => option.label.trim())
+          .map((option) =>
+            option.description.trim()
+              ? { label: option.label.trim(), description: option.description.trim() }
+              : { label: option.label.trim() },
+          );
+      }
+      return entry;
+    });
+    const body: Record<string, unknown> = {
+      model: selectedModel.trim(),
+      input: decInput,
+      questions,
+    };
+    if (decSafetyId.trim()) body.safety_identifier = decSafetyId.trim();
+    return body;
+  }
+
+  async function runDecision() {
+    if (decisionRunning) return;
+    if (!connectedEndpoint || !connectedToken) {
+      setError("Connect to an endpoint first.");
+      return;
+    }
+    const isSystemOne = mode === "systemone";
+    const validationError = isSystemOne ? validateSystemOneRequest() : validateDecisionsRequest();
+    if (validationError) {
+      setError(validationError);
+      setNotice("");
+      return;
+    }
+
+    setDecisionRunning(true);
+    setDecisionResult(null);
+    setDecisionLatencyMs(null);
+    setShowRawResponse(false);
+    setError("");
+    setNotice("");
+
+    const body = isSystemOne ? buildSystemOneBody() : buildDecisionsBody();
+    const path = isSystemOne ? "/systemone" : "/decisions";
+    const controller = new AbortController();
+    decisionAbortRef.current = controller;
+    let timedOut = false;
+    const timeout = window.setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, DECISION_TIMEOUT_MS);
+    const start = nowMs();
+
+    try {
+      const json = await postJson(
+        connectedEndpoint,
+        connectedToken,
+        path,
+        body,
+        controller.signal,
+        connectedEndpointHeaders,
+        currentModelHeaders,
+      );
+      if (decisionAbortRef.current !== controller) return;
+      setDecisionResult({ body: json });
+      setDecisionLatencyMs(Math.max(1, nowMs() - start));
+    } catch (e: unknown) {
+      if (decisionAbortRef.current !== controller) return;
+      if (e instanceof Error && e.name === "AbortError") {
+        if (timedOut) setError(`Request timed out after ${DECISION_TIMEOUT_MS / 1000}s.`);
+      } else {
+        setError(getErrorMessage(e));
+      }
+    } finally {
+      window.clearTimeout(timeout);
+      if (decisionAbortRef.current === controller) {
+        decisionAbortRef.current = null;
+        setDecisionRunning(false);
+      }
+    }
+  }
+
+  function cancelDecision() {
+    decisionAbortRef.current?.abort();
+  }
+
+  function renderDecisionResults() {
+    if (!decisionResult) return null;
+    const body = decisionResult.body;
+    const answers = body.answers;
+    const entries: { key: string; answer: Record<string, unknown> }[] = [];
+    if (Array.isArray(answers)) {
+      for (let index = 0; index < answers.length; index += 1) {
+        const record = asRecord(answers[index]);
+        const key = typeof record.name === "string" && record.name ? record.name : `#${index + 1}`;
+        entries.push({ key, answer: record });
+      }
+    } else if (answers && typeof answers === "object") {
+      for (const [key, value] of Object.entries(answers as Record<string, unknown>)) {
+        entries.push({ key, answer: asRecord(value) });
+      }
+    }
+    const usage = asRecord(body.usage);
+    const usageEntries = Object.entries(usage).filter(([, value]) => typeof value === "number");
+    const responseModel = typeof body.model === "string" ? body.model : "";
+
+    return (
+      <div
+        style={{
+          display: "flex",
+          flexDirection: "column",
+          gap: "var(--dt-space-3)",
+          padding: "var(--dt-space-4)",
+          backgroundColor: "var(--dt-bg-secondary)",
+          border: "1px solid var(--dt-border-primary)",
+          borderRadius: "var(--dt-radius-lg)",
+        }}
+      >
+        <div style={{ display: "flex", alignItems: "center", gap: "var(--dt-space-2)", flexWrap: "wrap" }}>
+          <ListChecks size={16} color="var(--dt-accent-primary)" />
+          <span style={{ fontSize: "var(--dt-text-sm)", fontWeight: "var(--dt-font-semibold)", color: "var(--dt-text-primary)" }}>
+            Response
+          </span>
+          {responseModel && (
+            <span
+              style={{
+                fontFamily: "var(--dt-font-mono)",
+                fontSize: "var(--dt-text-xs)",
+                padding: "1px 8px",
+                backgroundColor: "rgba(99, 102, 241, 0.1)",
+                border: "1px solid var(--dt-accent-primary)",
+                color: "var(--dt-accent-primary)",
+                borderRadius: "var(--dt-radius-full)",
+              }}
+            >
+              {responseModel}
+            </span>
+          )}
+          {decisionLatencyMs !== null && (
+            <span
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 4,
+                fontSize: "var(--dt-text-xs)",
+                color: "var(--dt-text-tertiary)",
+                fontFamily: "var(--dt-font-mono)",
+              }}
+            >
+              <Timer size={12} /> {decisionLatencyMs < 1000 ? `${decisionLatencyMs.toFixed(0)} ms` : `${(decisionLatencyMs / 1000).toFixed(2)} s`}
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={() => setShowRawResponse((prev) => !prev)}
+            aria-expanded={showRawResponse}
+            style={{
+              marginLeft: "auto",
+              minHeight: isMobile ? "44px" : "32px",
+              padding: "0 var(--dt-space-3)",
+              display: "inline-flex",
+              alignItems: "center",
+              gap: "var(--dt-space-1)",
+              backgroundColor: showRawResponse ? "rgba(99, 102, 241, 0.12)" : "var(--dt-bg-tertiary)",
+              border: "1px solid " + (showRawResponse ? "var(--dt-accent-primary)" : "var(--dt-border-primary)"),
+              borderRadius: "var(--dt-radius-md)",
+              color: showRawResponse ? "var(--dt-accent-primary)" : "var(--dt-text-secondary)",
+              fontSize: "var(--dt-text-xs)",
+              cursor: "pointer",
+            }}
+          >
+            <Braces size={13} /> Raw response
+          </button>
+        </div>
+
+        {entries.length > 0 ? (
+          <div style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr" : "repeat(auto-fit, minmax(240px, 1fr))", gap: "var(--dt-space-3)" }}>
+            {entries.map((entry) => (
+              <AnswerCard key={entry.key} name={entry.key} answer={entry.answer} />
+            ))}
+          </div>
+        ) : (
+          <div style={{ fontSize: "var(--dt-text-sm)", color: "var(--dt-text-tertiary)" }}>
+            The response did not include any answers.
+          </div>
+        )}
+
+        {usageEntries.length > 0 && (
+          <div style={{ display: "flex", gap: "var(--dt-space-3)", flexWrap: "wrap", fontSize: "var(--dt-text-xs)", color: "var(--dt-text-tertiary)" }}>
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+              <Hash size={12} /> Usage:
+            </span>
+            {usageEntries.map(([key, value]) => (
+              <span key={key} style={{ fontFamily: "var(--dt-font-mono)", color: "var(--dt-text-secondary)" }}>
+                {key.replace(/_/g, " ")} {String(value)}
+              </span>
+            ))}
+          </div>
+        )}
+
+        {showRawResponse && (
+          <pre
+            style={{
+              margin: 0,
+              padding: "var(--dt-space-3)",
+              backgroundColor: "var(--dt-bg-primary)",
+              border: "1px solid var(--dt-border-primary)",
+              borderRadius: "var(--dt-radius-md)",
+              overflowX: "auto",
+              fontSize: "var(--dt-text-xs)",
+              fontFamily: "var(--dt-font-mono)",
+              color: "var(--dt-text-secondary)",
+              maxHeight: "360px",
+            }}
+          >
+            {JSON.stringify(body, null, 2)}
+          </pre>
+        )}
+      </div>
+    );
+  }
+
   const statusColor =
     status === "connected"
       ? "var(--dt-status-success)"
@@ -1823,7 +2938,7 @@ function OpenAIPlayground() {
                 <button
                   key={model.id}
                   type="button"
-                  onClick={() => startChat(model.id)}
+                  onClick={() => (mode === "chat" ? startChat(model.id) : setSelectedModel(model.id))}
                   style={{
                     textAlign: "left",
                     cursor: "pointer",
@@ -2769,12 +3884,695 @@ function OpenAIPlayground() {
     </div>
   );
 
+  const decisionInputStyle: CSSProperties = {
+    width: "100%",
+    boxSizing: "border-box",
+    minHeight: isMobile ? "46px" : "40px",
+    padding: "var(--dt-space-2) var(--dt-space-3)",
+    backgroundColor: "var(--dt-bg-tertiary)",
+    border: "1px solid var(--dt-border-primary)",
+    borderRadius: "var(--dt-radius-md)",
+    color: "var(--dt-text-primary)",
+    fontSize: isMobile ? "16px" : "var(--dt-text-sm)",
+    fontFamily: "var(--dt-font-mono)",
+    outline: "none",
+  };
+  const decisionLabelStyle: CSSProperties = {
+    display: "block",
+    fontSize: "var(--dt-text-xs)",
+    color: "var(--dt-text-secondary)",
+    marginBottom: "var(--dt-space-1)",
+  };
+  const questionCardStyle: CSSProperties = {
+    display: "flex",
+    flexDirection: "column",
+    gap: "var(--dt-space-3)",
+    padding: "var(--dt-space-3)",
+    backgroundColor: "var(--dt-bg-tertiary)",
+    border: "1px solid var(--dt-border-primary)",
+    borderRadius: "var(--dt-radius-md)",
+  };
+  const sectionTitleStyle: CSSProperties = {
+    fontSize: "var(--dt-text-xs)",
+    fontWeight: "var(--dt-font-semibold)",
+    color: "var(--dt-text-tertiary)",
+    textTransform: "uppercase",
+    letterSpacing: "0.04em",
+  };
+
+  const decisionPanel = (
+    <div
+      style={{
+        display: "flex",
+        flexDirection: "column",
+        minHeight: 0,
+        backgroundColor: "var(--dt-bg-secondary)",
+        border: "1px solid var(--dt-border-primary)",
+        borderRadius: "var(--dt-radius-lg)",
+        overflow: "hidden",
+      }}
+    >
+      <div
+        style={{
+          display: "flex",
+          alignItems: "center",
+          gap: "var(--dt-space-2)",
+          flexWrap: "wrap",
+          padding: isMobile ? "var(--dt-space-3)" : "var(--dt-space-3) var(--dt-space-5)",
+          borderBottom: "1px solid var(--dt-border-primary)",
+        }}
+      >
+        {mode === "systemone" ? (
+          <ListChecks size={16} color="var(--dt-accent-primary)" />
+        ) : (
+          <Scale size={16} color="var(--dt-accent-primary)" />
+        )}
+        <span style={{ fontSize: "var(--dt-text-sm)", fontWeight: "var(--dt-font-semibold)", color: "var(--dt-text-primary)" }}>
+          {mode === "systemone" ? "System One" : "OpenAI Decisions"}
+        </span>
+        <span
+          style={{
+            fontFamily: "var(--dt-font-mono)",
+            fontSize: "var(--dt-text-xs)",
+            padding: "var(--dt-space-1) var(--dt-space-2)",
+            backgroundColor: "rgba(99, 102, 241, 0.1)",
+            border: "1px solid var(--dt-accent-primary)",
+            color: "var(--dt-accent-primary)",
+            borderRadius: "var(--dt-radius-full)",
+          }}
+        >
+          {mode === "systemone" ? "POST /systemone" : "POST /decisions"}
+        </span>
+
+        <div style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: "var(--dt-space-2)", flexWrap: "wrap" }}>
+          {!connectedEndpoint && (
+            <span style={{ fontSize: "var(--dt-text-xs)", color: "var(--dt-text-tertiary)" }}>
+              Connect to an endpoint first.
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={() => setShowModelHeaders((prev) => !prev)}
+            disabled={!selectedModel.trim()}
+            title={selectedModel ? `Configure custom headers specifically for ${selectedModel}` : "Enter a model id first"}
+            aria-label="Model custom headers"
+            aria-expanded={showModelHeaders}
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: "var(--dt-space-1)",
+              minHeight: isMobile ? "44px" : "34px",
+              padding: "0 var(--dt-space-2)",
+              backgroundColor: showModelHeaders || activeModelHeadersCount > 0 ? "rgba(99, 102, 241, 0.15)" : "var(--dt-bg-tertiary)",
+              border: "1px solid " + (showModelHeaders || activeModelHeadersCount > 0 ? "var(--dt-accent-primary)" : "var(--dt-border-primary)"),
+              borderRadius: "var(--dt-radius-md)",
+              color: showModelHeaders || activeModelHeadersCount > 0 ? "var(--dt-accent-primary)" : "var(--dt-text-secondary)",
+              fontSize: "var(--dt-text-xs)",
+              cursor: selectedModel.trim() ? "pointer" : "not-allowed",
+              opacity: selectedModel.trim() ? 1 : 0.5,
+            }}
+          >
+            <SlidersHorizontal size={13} />
+            <span>Headers</span>
+            {activeModelHeadersCount > 0 && (
+              <span
+                style={{
+                  fontSize: "11px",
+                  padding: "0 5px",
+                  backgroundColor: "var(--dt-accent-primary)",
+                  color: "white",
+                  borderRadius: "var(--dt-radius-full)",
+                  fontWeight: "var(--dt-font-bold)",
+                }}
+              >
+                {activeModelHeadersCount}
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={decisionRunning ? cancelDecision : () => void runDecision()}
+            disabled={!connectedEndpoint || !selectedModel.trim()}
+            title={
+              decisionRunning
+                ? "Cancel request"
+                : !connectedEndpoint
+                  ? "Connect to an endpoint first"
+                  : !selectedModel.trim()
+                    ? "Enter a model id first"
+                    : `Send this ${mode === "systemone" ? "System One" : "Decisions"} request`
+            }
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: "var(--dt-space-1)",
+              minHeight: isMobile ? "44px" : "34px",
+              padding: "0 var(--dt-space-3)",
+              backgroundColor: decisionRunning ? "rgba(239, 68, 68, 0.15)" : "var(--dt-accent-primary)",
+              border: decisionRunning ? "1px solid var(--dt-accent-error)" : "none",
+              borderRadius: "var(--dt-radius-md)",
+              color: decisionRunning ? "var(--dt-accent-error)" : "white",
+              fontSize: "var(--dt-text-sm)",
+              fontWeight: "var(--dt-font-semibold)",
+              cursor: !connectedEndpoint || !selectedModel.trim() ? "not-allowed" : "pointer",
+              opacity: !connectedEndpoint || !selectedModel.trim() ? 0.6 : 1,
+            }}
+          >
+            {decisionRunning ? (
+              <>
+                <Loader2 size={14} style={{ animation: "spin 1s linear infinite" }} /> Cancel
+              </>
+            ) : (
+              <>
+                <Play size={14} /> Run
+              </>
+            )}
+          </button>
+        </div>
+      </div>
+
+      <div
+        className="dt-scroll"
+        style={{
+          flex: 1,
+          overflowY: "auto",
+          padding: isMobile ? "var(--dt-space-3)" : "var(--dt-space-4) var(--dt-space-5)",
+          display: "flex",
+          flexDirection: "column",
+          gap: "var(--dt-space-4)",
+        }}
+      >
+        {showModelHeaders && selectedModel.trim() && (
+          <HeadersEditor
+            title={`Model Custom Headers (${selectedModel})`}
+            subtitle={`Sent with this ${mode === "systemone" ? "System One" : "Decisions"} request. Inherits endpoint headers unless overridden.`}
+            headers={currentModelHeaders}
+            onChange={(next) => handleModelHeadersChange(selectedModel, next)}
+            onClose={() => setShowModelHeaders(false)}
+            inheritedHeaders={connectedEndpointHeaders}
+          />
+        )}
+
+        {error && (
+          <div
+            role="alert"
+            className="dt-alert"
+            style={{
+              padding: "var(--dt-space-3) var(--dt-space-4)",
+              backgroundColor: "rgba(239, 68, 68, 0.1)",
+              border: "1px solid var(--dt-accent-error)",
+              color: "var(--dt-accent-error)",
+              borderRadius: "var(--dt-radius-md)",
+              fontSize: "var(--dt-text-sm)",
+              wordBreak: "break-word",
+            }}
+          >
+            {error}
+          </div>
+        )}
+
+        <div style={{ display: "flex", gap: "var(--dt-space-3)", flexWrap: "wrap", alignItems: "flex-end" }}>
+          <div style={{ flex: "1 1 240px", minWidth: 0 }}>
+            <label htmlFor="decision-model" style={decisionLabelStyle}>
+              Model id
+            </label>
+            <input
+              id="decision-model"
+              name="decision-model"
+              type="text"
+              value={selectedModel}
+              onChange={(e) => setSelectedModel(e.target.value)}
+              placeholder="typesafe/jev-1.14"
+              list="decision-model-options"
+              spellCheck={false}
+              autoComplete="off"
+              autoCorrect="off"
+              autoCapitalize="none"
+              style={decisionInputStyle}
+              data-testid="decision-model-input"
+            />
+            <datalist id="decision-model-options">
+              {models.map((model) => (
+                <option key={model.id} value={model.id} />
+              ))}
+            </datalist>
+            <span style={{ display: "block", marginTop: "var(--dt-space-1)", fontSize: "var(--dt-text-xs)", color: "var(--dt-text-tertiary)" }}>
+              Free text — works even when this endpoint does not advertise a model list.
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={mode === "systemone" ? loadSystemOneExample : loadDecisionsExample}
+            title="Fill a working ticket-triage example"
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: "var(--dt-space-1)",
+              minHeight: isMobile ? "46px" : "40px",
+              padding: "0 var(--dt-space-3)",
+              backgroundColor: "rgba(16, 185, 129, 0.12)",
+              border: "1px solid var(--dt-accent-success)",
+              borderRadius: "var(--dt-radius-md)",
+              color: "var(--dt-accent-success)",
+              fontSize: "var(--dt-text-sm)",
+              fontWeight: "var(--dt-font-medium)",
+              cursor: "pointer",
+            }}
+          >
+            <Sparkles size={14} /> Load example
+          </button>
+        </div>
+
+        {mode === "systemone" ? (
+          <>
+            <div>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "var(--dt-space-2)", flexWrap: "wrap", marginBottom: "var(--dt-space-1)" }}>
+                <label htmlFor="so-state" style={{ ...decisionLabelStyle, marginBottom: 0 }}>
+                  State
+                </label>
+                <label
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: "var(--dt-space-2)",
+                    minHeight: isMobile ? "44px" : "28px",
+                    fontSize: "var(--dt-text-xs)",
+                    color: "var(--dt-text-secondary)",
+                    cursor: "pointer",
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={soStateIsJson}
+                    onChange={(e) => setSoStateIsJson(e.target.checked)}
+                    style={{ width: 16, height: 16, accentColor: "var(--dt-accent-primary)" }}
+                  />
+                  <Braces size={13} /> State is JSON
+                </label>
+              </div>
+              <textarea
+                id="so-state"
+                value={soState}
+                onChange={(e) => setSoState(e.target.value)}
+                rows={soStateIsJson ? 6 : 4}
+                placeholder={soStateIsJson ? '{ "message": "...", "plan": "Launch" }' : "Paste the text, record, or chat log to evaluate..."}
+                spellCheck={soStateIsJson ? false : undefined}
+                style={{
+                  ...decisionInputStyle,
+                  resize: "vertical",
+                  minHeight: "90px",
+                  fontFamily: soStateIsJson ? "var(--dt-font-mono)" : "var(--dt-font-sans)",
+                  lineHeight: "var(--dt-leading-normal)",
+                }}
+              />
+            </div>
+
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "var(--dt-space-2)", flexWrap: "wrap" }}>
+              <span style={sectionTitleStyle}>Questions ({soQuestions.length})</span>
+              <button
+                type="button"
+                onClick={addSoQuestion}
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: "var(--dt-space-1)",
+                  minHeight: isMobile ? "44px" : "32px",
+                  padding: "0 var(--dt-space-3)",
+                  backgroundColor: "var(--dt-bg-tertiary)",
+                  border: "1px dashed var(--dt-border-secondary)",
+                  borderRadius: "var(--dt-radius-md)",
+                  color: "var(--dt-text-secondary)",
+                  fontSize: "var(--dt-text-xs)",
+                  cursor: "pointer",
+                }}
+              >
+                <Plus size={13} /> Add question
+              </button>
+            </div>
+
+            {soQuestions.map((question, index) => (
+              <div key={question.id} style={questionCardStyle}>
+                <div style={{ display: "flex", gap: "var(--dt-space-2)", alignItems: "center", flexWrap: "wrap" }}>
+                  <span style={{ fontFamily: "var(--dt-font-mono)", fontSize: "var(--dt-text-xs)", color: "var(--dt-text-tertiary)" }}>
+                    Q{index + 1}
+                  </span>
+                  <input
+                    type="text"
+                    value={question.name}
+                    onChange={(e) => patchSoQuestion(question.id, { name: e.target.value })}
+                    placeholder="question_name"
+                    aria-label="Question name"
+                    spellCheck={false}
+                    autoComplete="off"
+                    style={{ ...decisionInputStyle, flex: "1 1 180px", width: "auto" }}
+                  />
+                  <select
+                    value={question.type}
+                    onChange={(e) => changeSoQuestionType(question.id, e.target.value as SystemOneQuestionType)}
+                    aria-label="Question type"
+                    style={{ ...decisionInputStyle, flex: "0 0 auto", width: isMobile ? "100%" : "130px" }}
+                  >
+                    <option value="noul">noul</option>
+                    <option value="choice">choice</option>
+                    <option value="score">score</option>
+                    <option value="box">box</option>
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => removeSoQuestion(question.id)}
+                    title="Remove question"
+                    aria-label="Remove question"
+                    style={{
+                      minWidth: isMobile ? "44px" : "34px",
+                      minHeight: isMobile ? "44px" : "34px",
+                      display: "inline-flex",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      backgroundColor: "transparent",
+                      border: "1px solid var(--dt-border-primary)",
+                      borderRadius: "var(--dt-radius-sm)",
+                      color: "var(--dt-text-tertiary)",
+                      cursor: "pointer",
+                      flexShrink: 0,
+                    }}
+                  >
+                    <Trash2 size={14} />
+                  </button>
+                </div>
+
+                <div>
+                  <label style={decisionLabelStyle}>Instructions</label>
+                  <textarea
+                    value={question.instructions}
+                    onChange={(e) => patchSoQuestion(question.id, { instructions: e.target.value })}
+                    rows={2}
+                    aria-label={`Instructions for question ${index + 1}`}
+                    placeholder="What should the model judge?"
+                    style={{
+                      ...decisionInputStyle,
+                      resize: "vertical",
+                      minHeight: "56px",
+                      fontFamily: "var(--dt-font-sans)",
+                      lineHeight: "var(--dt-leading-normal)",
+                    }}
+                  />
+                </div>
+
+                {question.type === "noul" && (
+                  <div style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr" : "1fr 1fr", gap: "var(--dt-space-2)" }}>
+                    <input
+                      type="text"
+                      value={question.trueDescription}
+                      onChange={(e) => patchSoQuestion(question.id, { trueDescription: e.target.value })}
+                      placeholder="criteria.true (optional)"
+                      aria-label="True description"
+                      spellCheck={false}
+                      style={decisionInputStyle}
+                    />
+                    <input
+                      type="text"
+                      value={question.falseDescription}
+                      onChange={(e) => patchSoQuestion(question.id, { falseDescription: e.target.value })}
+                      placeholder="criteria.false (optional)"
+                      aria-label="False description"
+                      spellCheck={false}
+                      style={decisionInputStyle}
+                    />
+                  </div>
+                )}
+
+                {question.type === "choice" && (
+                  <div style={{ display: "flex", flexDirection: "column", gap: "var(--dt-space-2)" }}>
+                    <span style={sectionTitleStyle}>Criteria (label → when to choose it)</span>
+                    <OptionRowsEditor
+                      options={question.options}
+                      labelPlaceholder="label"
+                      descriptionPlaceholder="when it applies"
+                      addLabel="Add option"
+                      isMobile={isMobile}
+                      onChange={(optionId, patch) => patchSoOption(question.id, optionId, patch)}
+                      onAdd={() => addSoOption(question.id)}
+                      onRemove={(optionId) => removeSoOption(question.id, optionId)}
+                    />
+                  </div>
+                )}
+
+                {question.type === "score" && (
+                  <div style={{ display: "flex", flexDirection: "column", gap: "var(--dt-space-2)" }}>
+                    <span style={sectionTitleStyle}>Levels (lowest first)</span>
+                    <OptionRowsEditor
+                      options={question.options}
+                      labelPlaceholder="level"
+                      descriptionPlaceholder="what this level means (optional)"
+                      addLabel="Add level"
+                      isMobile={isMobile}
+                      onChange={(optionId, patch) => patchSoOption(question.id, optionId, patch)}
+                      onAdd={() => addSoOption(question.id)}
+                      onRemove={(optionId) => removeSoOption(question.id, optionId)}
+                    />
+                  </div>
+                )}
+
+                {question.type === "box" && (
+                  <div
+                    role="note"
+                    style={{
+                      display: "flex",
+                      gap: "var(--dt-space-2)",
+                      alignItems: "flex-start",
+                      padding: "var(--dt-space-2) var(--dt-space-3)",
+                      backgroundColor: "rgba(245, 158, 11, 0.12)",
+                      border: "1px solid #f59e0b",
+                      borderRadius: "var(--dt-radius-sm)",
+                      color: "#fbbf24",
+                      fontSize: "var(--dt-text-xs)",
+                      lineHeight: "var(--dt-leading-normal)",
+                    }}
+                  >
+                    <span style={{ fontWeight: "var(--dt-font-semibold)", flexShrink: 0 }}>Warning:</span>
+                    <span>
+                      Box questions need image input, which this playground does not send yet — TypeSafe
+                      expects an image asset plus the <code>TypeSafe-Danger-Zone-Images: true</code> header.
+                      The request will likely be refused until images are supported.
+                    </span>
+                  </div>
+                )}
+              </div>
+            ))}
+          </>
+        ) : (
+          <>
+            <div>
+              <label htmlFor="dec-input" style={decisionLabelStyle}>
+                Input
+              </label>
+              <textarea
+                id="dec-input"
+                value={decInput}
+                onChange={(e) => setDecInput(e.target.value)}
+                rows={4}
+                placeholder="Paste the text or record to evaluate..."
+                style={{
+                  ...decisionInputStyle,
+                  resize: "vertical",
+                  minHeight: "90px",
+                  fontFamily: "var(--dt-font-sans)",
+                  lineHeight: "var(--dt-leading-normal)",
+                }}
+              />
+            </div>
+
+            <div>
+              <label htmlFor="dec-safety" style={decisionLabelStyle}>
+                safety_identifier (optional)
+              </label>
+              <input
+                id="dec-safety"
+                type="text"
+                value={decSafetyId}
+                onChange={(e) => setDecSafetyId(e.target.value)}
+                placeholder="user-1234"
+                spellCheck={false}
+                autoComplete="off"
+                style={decisionInputStyle}
+              />
+            </div>
+
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "var(--dt-space-2)", flexWrap: "wrap" }}>
+              <span style={sectionTitleStyle}>Questions ({decQuestions.length})</span>
+              <button
+                type="button"
+                onClick={addDecQuestion}
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: "var(--dt-space-1)",
+                  minHeight: isMobile ? "44px" : "32px",
+                  padding: "0 var(--dt-space-3)",
+                  backgroundColor: "var(--dt-bg-tertiary)",
+                  border: "1px dashed var(--dt-border-secondary)",
+                  borderRadius: "var(--dt-radius-md)",
+                  color: "var(--dt-text-secondary)",
+                  fontSize: "var(--dt-text-xs)",
+                  cursor: "pointer",
+                }}
+              >
+                <Plus size={13} /> Add question
+              </button>
+            </div>
+
+            {decQuestions.map((question, index) => (
+              <div key={question.id} style={questionCardStyle}>
+                <div style={{ display: "flex", gap: "var(--dt-space-2)", alignItems: "center", flexWrap: "wrap" }}>
+                  <span style={{ fontFamily: "var(--dt-font-mono)", fontSize: "var(--dt-text-xs)", color: "var(--dt-text-tertiary)" }}>
+                    Q{index + 1}
+                  </span>
+                  <input
+                    type="text"
+                    value={question.name}
+                    onChange={(e) => patchDecQuestion(question.id, { name: e.target.value })}
+                    placeholder="question_name"
+                    aria-label="Question name"
+                    spellCheck={false}
+                    autoComplete="off"
+                    style={{ ...decisionInputStyle, flex: "1 1 180px", width: "auto" }}
+                  />
+                  <select
+                    value={question.type}
+                    onChange={(e) => changeDecQuestionType(question.id, e.target.value as DecisionsQuestionType)}
+                    aria-label="Question type"
+                    style={{ ...decisionInputStyle, flex: "0 0 auto", width: isMobile ? "100%" : "130px" }}
+                  >
+                    <option value="predicate">predicate</option>
+                    <option value="choice">choice</option>
+                    <option value="score">score</option>
+                    <option value="box">box</option>
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => removeDecQuestion(question.id)}
+                    title="Remove question"
+                    aria-label="Remove question"
+                    style={{
+                      minWidth: isMobile ? "44px" : "34px",
+                      minHeight: isMobile ? "44px" : "34px",
+                      display: "inline-flex",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      backgroundColor: "transparent",
+                      border: "1px solid var(--dt-border-primary)",
+                      borderRadius: "var(--dt-radius-sm)",
+                      color: "var(--dt-text-tertiary)",
+                      cursor: "pointer",
+                      flexShrink: 0,
+                    }}
+                  >
+                    <Trash2 size={14} />
+                  </button>
+                </div>
+
+                <div>
+                  <label style={decisionLabelStyle}>Instructions</label>
+                  <textarea
+                    value={question.instructions}
+                    onChange={(e) => patchDecQuestion(question.id, { instructions: e.target.value })}
+                    rows={2}
+                    aria-label={`Instructions for question ${index + 1}`}
+                    placeholder="What should the model judge?"
+                    style={{
+                      ...decisionInputStyle,
+                      resize: "vertical",
+                      minHeight: "56px",
+                      fontFamily: "var(--dt-font-sans)",
+                      lineHeight: "var(--dt-leading-normal)",
+                    }}
+                  />
+                </div>
+
+                {question.type === "choice" && (
+                  <div style={{ display: "flex", flexDirection: "column", gap: "var(--dt-space-2)" }}>
+                    <span style={sectionTitleStyle}>Choices (value → when to choose it)</span>
+                    <OptionRowsEditor
+                      options={question.options}
+                      labelPlaceholder="value"
+                      descriptionPlaceholder="description (optional)"
+                      addLabel="Add choice"
+                      isMobile={isMobile}
+                      onChange={(optionId, patch) => patchDecOption(question.id, optionId, patch)}
+                      onAdd={() => addDecOption(question.id)}
+                      onRemove={(optionId) => removeDecOption(question.id, optionId)}
+                    />
+                  </div>
+                )}
+
+                {question.type === "score" && (
+                  <div style={{ display: "flex", flexDirection: "column", gap: "var(--dt-space-2)" }}>
+                    <span style={sectionTitleStyle}>Levels (lowest first)</span>
+                    <OptionRowsEditor
+                      options={question.options}
+                      labelPlaceholder="level"
+                      descriptionPlaceholder="what this level means (optional)"
+                      addLabel="Add level"
+                      isMobile={isMobile}
+                      onChange={(optionId, patch) => patchDecOption(question.id, optionId, patch)}
+                      onAdd={() => addDecOption(question.id)}
+                      onRemove={(optionId) => removeDecOption(question.id, optionId)}
+                    />
+                  </div>
+                )}
+
+                {question.type === "predicate" && (
+                  <span style={{ fontSize: "var(--dt-text-xs)", color: "var(--dt-text-tertiary)" }}>
+                    Predicate questions use instructions only and return a probability.
+                  </span>
+                )}
+
+                {question.type === "box" && (
+                  <div
+                    role="note"
+                    style={{
+                      display: "flex",
+                      gap: "var(--dt-space-2)",
+                      alignItems: "flex-start",
+                      padding: "var(--dt-space-2) var(--dt-space-3)",
+                      backgroundColor: "rgba(245, 158, 11, 0.12)",
+                      border: "1px solid #f59e0b",
+                      borderRadius: "var(--dt-radius-sm)",
+                      color: "#fbbf24",
+                      fontSize: "var(--dt-text-xs)",
+                      lineHeight: "var(--dt-leading-normal)",
+                    }}
+                  >
+                    <span style={{ fontWeight: "var(--dt-font-semibold)", flexShrink: 0 }}>Warning:</span>
+                    <span>
+                      Box questions need an image (<code>input_image</code> message parts), which this
+                      playground does not send yet. The request will likely be refused until images are
+                      supported.
+                    </span>
+                  </div>
+                )}
+              </div>
+            ))}
+          </>
+        )}
+
+        <div style={{ fontSize: "var(--dt-text-xs)", color: "var(--dt-text-tertiary)" }}>
+          Decision endpoints return one JSON response (no streaming). A single request is sent when you press Run.
+        </div>
+
+        {renderDecisionResults()}
+      </div>
+    </div>
+  );
+
   const showConnectionEditor = !isMobile || connectionExpanded || status !== "connected";
 
   const workspace = isMobile ? (
     <div style={{ display: "flex", flexDirection: "column", gap: "var(--dt-space-4)" }}>
       <div style={{ height: "min(340px, 40vh)", minHeight: "200px", display: "flex", flexShrink: 0 }}>{modelsPanel}</div>
-      <div ref={chatPanelRef} style={{ height: "min(620px, 66vh)", display: "flex", flexShrink: 0, scrollMarginTop: "var(--dt-space-3)" }}>{chatPanel}</div>
+      <div ref={chatPanelRef} style={{ height: "min(620px, 66vh)", display: "flex", flexShrink: 0, scrollMarginTop: "var(--dt-space-3)" }}>
+        {mode === "chat" ? chatPanel : decisionPanel}
+      </div>
     </div>
   ) : (
     <div
@@ -2788,7 +4586,7 @@ function OpenAIPlayground() {
       }}
     >
       {modelsPanel}
-      {chatPanel}
+      {mode === "chat" ? chatPanel : decisionPanel}
     </div>
   );
 
@@ -2839,7 +4637,7 @@ function OpenAIPlayground() {
             OpenAI Playground
           </h1>
           <p style={{ margin: 0, fontSize: "var(--dt-text-sm)", color: "var(--dt-text-secondary)" }}>
-            Connect to any OpenAI-compatible endpoint, browse its models, and chat with streaming responses. Credentials are saved in this browser and stay until you remove them.
+            Connect to any OpenAI-compatible endpoint, browse its models, and chat with streaming responses — or test decision/Jev endpoints (<code>/systemone</code> and <code>/decisions</code>). Credentials are saved in this browser and stay until you remove them.
           </p>
         </div>
         <div
@@ -2867,6 +4665,58 @@ function OpenAIPlayground() {
                   : "Not connected"}
           </span>
         </div>
+      </div>
+
+      <div
+        role="group"
+        aria-label="Playground mode"
+        style={{
+          display: "inline-flex",
+          flexWrap: "wrap",
+          gap: 4,
+          padding: 4,
+          marginBottom: headerGap,
+          backgroundColor: "var(--dt-bg-secondary)",
+          border: "1px solid var(--dt-border-primary)",
+          borderRadius: "var(--dt-radius-md)",
+          alignSelf: "flex-start",
+          maxWidth: "100%",
+          flexShrink: 0,
+        }}
+      >
+        {(
+          [
+            { id: "chat" as const, label: "Chat", icon: MessageSquare },
+            { id: "systemone" as const, label: "System One", icon: ListChecks },
+            { id: "decisions" as const, label: "Decisions", icon: Scale },
+          ]
+        ).map(({ id, label, icon: Icon }) => {
+          const active = mode === id;
+          return (
+            <button
+              key={id}
+              type="button"
+              aria-pressed={active}
+              onClick={() => switchMode(id)}
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: "var(--dt-space-2)",
+                minHeight: isMobile ? "44px" : "34px",
+                padding: "0 var(--dt-space-3)",
+                backgroundColor: active ? "var(--dt-accent-primary)" : "transparent",
+                border: "1px solid " + (active ? "var(--dt-accent-primary)" : "transparent"),
+                borderRadius: "var(--dt-radius-sm)",
+                color: active ? "white" : "var(--dt-text-secondary)",
+                fontSize: "var(--dt-text-sm)",
+                fontWeight: active ? "var(--dt-font-semibold)" : "var(--dt-font-medium)",
+                cursor: "pointer",
+              }}
+            >
+              <Icon size={15} /> {label}
+            </button>
+          );
+        })}
       </div>
 
       {notice && (
@@ -3139,11 +4989,15 @@ function OpenAIPlayground() {
   );
 }
 
+// Exporting the component keeps react-refresh's only-export-components rule
+// happy (the file otherwise only registers itself as a side effect).
+export { OpenAIPlayground };
+
 registerDevTool({
   author: "System",
   categoryId: ToolCategories.AI,
   description:
-    "Connect to any OpenAI-compatible endpoint, browse available models, and chat with streaming responses. Credentials and saved chats stay in this browser until you remove them.",
+    "Connect to any OpenAI-compatible endpoint, browse available models, and chat with streaming responses — or test decision/Jev endpoints (/systemone and /decisions) with typed questions. Credentials and saved chats stay in this browser until you remove them.",
   id: "openai-playground-tool",
   name: "OpenAI Playground",
   tool: OpenAIPlayground,
