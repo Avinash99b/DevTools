@@ -11,6 +11,7 @@ import {
   normalizeMcpUrl,
   parseHeadersJson,
   parseSseText,
+  redactMcpUrl,
   validateHeadersRecord,
 } from "../src/app/core/mcpClient.ts";
 import {
@@ -86,7 +87,11 @@ const MOCK_TOOLS_PAGE_1 = [
 ];
 const MOCK_TOOLS_PAGE_2 = [{ name: "paged_tool", description: "Second page tool" }];
 
-async function startStreamableMock() {
+async function startStreamableMock(config = {}) {
+  const expectedHeaders = config.expectedHeaders ?? {
+    authorization: "Bearer secret",
+    "x-custom": "yes",
+  };
   const state = {
     requests: [],
     deletes: [],
@@ -109,13 +114,18 @@ async function startStreamableMock() {
         return;
       }
 
-      if (req.headers.authorization !== "Bearer secret") {
-        sendJson(res, 401, { error: { message: "Missing or invalid token" } });
-        return;
-      }
-      if (req.headers["x-custom"] !== "yes") {
-        sendJson(res, 400, { error: { message: "Missing X-Custom header" } });
-        return;
+      for (const [name, value] of Object.entries(expectedHeaders)) {
+        if (req.headers[name] !== value) {
+          sendJson(res, name === "authorization" ? 401 : 400, {
+            error: {
+              message:
+                name === "authorization"
+                  ? "Missing or invalid token"
+                  : `Missing or invalid header ${name}`,
+            },
+          });
+          return;
+        }
       }
 
       const rawBody = await readBody(req);
@@ -370,7 +380,75 @@ async function startLegacyMock() {
   };
 }
 
+async function startRawMock(handler) {
+  const server = http.createServer(async (req, res) => {
+    try {
+      await handler(req, res);
+    } catch (error) {
+      if (!res.headersSent) sendJson(res, 500, { error: String(error) });
+      else res.end();
+    }
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  return {
+    baseUrl: `http://127.0.0.1:${port}`,
+    url: `http://127.0.0.1:${port}/mcp`,
+    close: () =>
+      new Promise((resolve) => {
+        server.closeAllConnections?.();
+        server.close(() => resolve());
+      }),
+  };
+}
+
+async function startLegacyHangMock(mode) {
+  let markSeen;
+  const seen = new Promise((resolve) => {
+    markSeen = resolve;
+  });
+  const sockets = new Set();
+  const server = http.createServer((req, res) => {
+    if (req.method === "POST") {
+      res.writeHead(405, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: "Method not allowed" }));
+      return;
+    }
+    if (req.method === "GET") {
+      sockets.add(res);
+      res.on("close", () => sockets.delete(res));
+      markSeen();
+      if (mode === "headers") {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.flushHeaders();
+      }
+      // "hang" mode intentionally never sends headers; "headers" never sends
+      // the endpoint event.
+    }
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  return {
+    url: `http://127.0.0.1:${port}/sse`,
+    seen,
+    close: () =>
+      new Promise((resolve) => {
+        for (const socket of sockets) socket.destroy();
+        server.closeAllConnections?.();
+        server.close(() => resolve());
+      }),
+  };
+}
+
 describe("MCP protocol helpers", () => {
+  test("redactMcpUrl hides token-like query parameters", () => {
+    assert.equal(
+      redactMcpUrl("https://example.com/mcp?api_key=abc&mode=full&token=123&X-Sig=xyz"),
+      "https://example.com/mcp?api_key=REDACTED&mode=full&token=REDACTED&X-Sig=REDACTED",
+    );
+    assert.equal(redactMcpUrl("https://example.com/mcp"), "https://example.com/mcp");
+  });
+
   test("normalizeMcpUrl validates and normalizes URLs", () => {
     assert.equal(normalizeMcpUrl(" https://example.com/mcp#frag "), "https://example.com/mcp");
     assert.equal(normalizeMcpUrl("http://localhost:3000/mcp"), "http://localhost:3000/mcp");
@@ -442,6 +520,28 @@ describe("MCP protocol helpers", () => {
     assert.equal(events[1].data, "line1\nline2");
     assert.equal(events[2].data, "tail");
     assert.equal(parseSseText("event: endpoint\ndata: /x\n\n").length, 1);
+  });
+
+  test("SSE parser keeps a multi-line event together when CRLF splits across chunks", () => {
+    const parser = new SseEventParser();
+    const events = [];
+    // A CR at the end of chunk 1 and LF at the start of chunk 2 is one CRLF,
+    // not an event boundary between the two data lines.
+    events.push(...parser.feed("event: message\r\ndata: a\r"));
+    events.push(...parser.feed("\ndata: b\r\n\r\n"));
+    assert.equal(events.length, 1);
+    assert.equal(events[0].event, "message");
+    assert.equal(events[0].data, "a\nb");
+
+    const loneCr = new SseEventParser();
+    const crEvents = [];
+    crEvents.push(...loneCr.feed("data: x\r"));
+    crEvents.push(...loneCr.feed("\rdata: y\r\r"));
+    crEvents.push(...loneCr.end());
+    assert.deepEqual(
+      crEvents.map((event) => event.data),
+      ["x", "y"],
+    );
   });
 
   test("schema helpers generate fields, defaults and validated arguments", () => {
@@ -590,7 +690,11 @@ describe("MCP client over Streamable HTTP", () => {
     assert.equal(echo.httpStatus, 200);
     assert.equal(echo.transport, "streamable-http");
     assert.ok(echo.latencyMs >= 0);
-    assert.equal(echo.raw.id, echo.raw.id);
+    const echoRequest = mock.state.requests.find(
+      (request) => request.body.method === "tools/call" && request.body.params?.name === "echo",
+    );
+    assert.ok(echoRequest);
+    assert.equal(echo.raw.id, echoRequest.body.id);
 
     const sum = await client.callTool("add", { a: 2, b: 5 });
     assert.deepEqual(sum.result.content, [{ type: "text", text: "7" }]);
@@ -704,6 +808,199 @@ describe("MCP client over Streamable HTTP", () => {
       },
     );
   });
+
+  test("supports API key and Basic auth and lets extra headers override auth", async () => {
+    const apiKeyMock = await startStreamableMock({
+      expectedHeaders: { "x-api-key": "api-key-123", "x-custom": "yes" },
+    });
+    try {
+      const client = new McpClient({
+        url: apiKeyMock.url,
+        auth: { type: "apiKey", headerName: "X-API-Key", apiKey: "api-key-123" },
+        extraHeaders: { "X-Custom": "yes" },
+        timeoutMs: 3000,
+      });
+      await client.connect();
+      assert.equal(client.isConnected, true);
+      await client.close();
+    } finally {
+      await apiKeyMock.close();
+    }
+
+    const basic = `Basic ${Buffer.from("alice:s3cret").toString("base64")}`;
+    const basicMock = await startStreamableMock({
+      expectedHeaders: { authorization: basic, "x-custom": "yes" },
+    });
+    try {
+      const client = new McpClient({
+        url: basicMock.url,
+        auth: { type: "basic", username: "alice", password: "s3cret" },
+        extraHeaders: { "X-Custom": "yes" },
+        timeoutMs: 3000,
+      });
+      await client.connect();
+      assert.equal(client.isConnected, true);
+      await client.close();
+    } finally {
+      await basicMock.close();
+    }
+
+    const overrideMock = await startStreamableMock({
+      expectedHeaders: { authorization: "Bearer override", "x-custom": "yes" },
+    });
+    try {
+      const client = new McpClient({
+        url: overrideMock.url,
+        auth: { type: "bearer", token: "from-auth-field" },
+        extraHeaders: { Authorization: "Bearer override", "X-Custom": "yes" },
+        timeoutMs: 3000,
+      });
+      await client.connect();
+      assert.equal(client.isConnected, true);
+      await client.close();
+    } finally {
+      await overrideMock.close();
+    }
+  });
+
+  test("rejects malformed tool responses, repeated cursors, and excessive pagination", async () => {
+    let pageCount = 0;
+    const rawServer = await startRawMock(async (req, res) => {
+      const url = new URL(req.url, "http://127.0.0.1");
+      const body = JSON.parse((await readBody(req)) || "{}");
+      if (body.method === "initialize") {
+        sendJson(res, 200, {
+          jsonrpc: "2.0",
+          id: body.id,
+          result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "Raw" } },
+        });
+        return;
+      }
+      if (body.method === "notifications/initialized") {
+        res.writeHead(202);
+        res.end();
+        return;
+      }
+      if (body.method === "tools/list") {
+        if (url.pathname === "/repeat-cursor") {
+          sendJson(res, 200, {
+            jsonrpc: "2.0",
+            id: body.id,
+            result: { tools: [], nextCursor: "same" },
+          });
+          return;
+        }
+        if (url.pathname === "/too-many-pages") {
+          pageCount += 1;
+          sendJson(res, 200, {
+            jsonrpc: "2.0",
+            id: body.id,
+            result: { tools: [], nextCursor: `cursor-${pageCount}` },
+          });
+          return;
+        }
+        if (url.pathname === "/bad-list") {
+          sendJson(res, 200, { jsonrpc: "2.0", id: body.id, result: { tools: "nope" } });
+          return;
+        }
+        if (url.pathname === "/batch") {
+          sendJson(res, 200, [
+            { jsonrpc: "2.0", method: "notifications/message", params: { message: "hi" } },
+            { jsonrpc: "2.0", id: body.id, result: { tools: [{ name: "batched" }] } },
+          ]);
+          return;
+        }
+      }
+      if (body.method === "tools/call") {
+        if (url.pathname === "/bad-call") {
+          sendJson(res, 200, { jsonrpc: "2.0", id: body.id, result: "not-an-object" });
+          return;
+        }
+        if (url.pathname === "/sse-close") {
+          res.writeHead(200, { "content-type": "text/event-stream" });
+          res.end();
+          return;
+        }
+      }
+      sendJson(res, 200, { jsonrpc: "2.0", id: body.id, error: { code: -32601, message: "Unknown" } });
+    });
+
+    async function open(path) {
+      const client = new McpClient({
+        url: `${rawServer.baseUrl}${path}`,
+        timeoutMs: 3000,
+      });
+      await client.connect();
+      return client;
+    }
+
+    try {
+      const repeat = await open("/repeat-cursor");
+      await assert.rejects(() => repeat.listTools(), /repeated pagination cursor/);
+      await repeat.close();
+
+      const tooMany = await open("/too-many-pages");
+      await assert.rejects(() => tooMany.listTools(), /more than 100 pages/);
+      await tooMany.close();
+
+      const badList = await open("/bad-list");
+      await assert.rejects(() => badList.listTools(), /invalid tools\/list response/);
+      await badList.close();
+
+      const badCall = await open("/bad-call");
+      await assert.rejects(() => badCall.callTool("x", {}), /invalid tools\/call result/);
+      await badCall.close();
+
+      const sseClose = await open("/sse-close");
+      await assert.rejects(
+        () => sseClose.callTool("x", {}),
+        /closed the SSE stream without returning a response/,
+      );
+      await sseClose.close();
+
+      const batch = await open("/batch");
+      assert.deepEqual(
+        (await batch.listTools()).map((tool) => tool.name),
+        ["batched"],
+      );
+      await batch.close();
+    } finally {
+      await rawServer.close();
+    }
+  });
+
+  test("maps HTTP 403 and 429 responses to clear errors", async () => {
+    const statusServer = await startRawMock(async (req, res) => {
+      const url = new URL(req.url, "http://127.0.0.1");
+      await readBody(req);
+      const status = url.pathname === "/forbidden" ? 403 : 429;
+      sendJson(res, status, { error: { message: "blocked by policy" } });
+    });
+    try {
+      const forbidden = new McpClient({ url: `${statusServer.baseUrl}/forbidden`, timeoutMs: 1000 });
+      await assert.rejects(
+        () => forbidden.connect(),
+        (error) => {
+          assert.ok(error instanceof McpError);
+          assert.equal(error.status, 403);
+          assert.match(error.message, /Authentication failed \(HTTP 403\)/);
+          return true;
+        },
+      );
+      const limited = new McpClient({ url: `${statusServer.baseUrl}/limited`, timeoutMs: 1000 });
+      await assert.rejects(
+        () => limited.connect(),
+        (error) => {
+          assert.ok(error instanceof McpError);
+          assert.equal(error.status, 429);
+          assert.match(error.message, /rate limited/);
+          return true;
+        },
+      );
+    } finally {
+      await statusServer.close();
+    }
+  });
 });
 
 describe("MCP client legacy SSE fallback", () => {
@@ -747,5 +1044,84 @@ describe("MCP client legacy SSE fallback", () => {
 
     await client.close();
     assert.equal(client.isConnected, false);
+  });
+
+  for (const mode of ["hang", "headers"]) {
+    test(`cancels legacy SSE handshake while ${mode === "hang" ? "waiting for headers" : "waiting for the endpoint event"}`, async () => {
+      const hangMock = await startLegacyHangMock(mode);
+      const hangClient = new McpClient({ url: hangMock.url, timeoutMs: 5000 });
+      try {
+        const pending = hangClient.connect();
+        await hangMock.seen;
+        hangClient.abortActive();
+        await assert.rejects(
+          () => pending,
+          (error) => {
+            assert.ok(error instanceof McpError);
+            assert.equal(error.code, "ABORTED");
+            assert.match(error.message, /cancelled/i);
+            assert.doesNotMatch(error.message, /Could not connect/);
+            return true;
+          },
+        );
+      } finally {
+        await hangClient.close().catch(() => undefined);
+        await hangMock.close();
+      }
+    });
+  }
+
+  test("notifies when an established legacy SSE stream closes", async () => {
+    let resolveLost;
+    const lost = new Promise((resolve) => {
+      resolveLost = resolve;
+    });
+    const lostClient = new McpClient({
+      url: mock.url,
+      auth: { type: "bearer", token: "legacy-secret" },
+      timeoutMs: 2000,
+      onConnectionLost: resolveLost,
+    });
+    try {
+      await lostClient.connect();
+      assert.equal(lostClient.isConnected, true);
+      for (const streamResponse of mock.state.clients) streamResponse.end();
+      const reason = await Promise.race([
+        lost,
+        delay(1000).then(() => {
+          throw new Error("timed out waiting for onConnectionLost");
+        }),
+      ]);
+      assert.match(String(reason), /closed/i);
+      assert.equal(lostClient.isConnected, false);
+    } finally {
+      await lostClient.close().catch(() => undefined);
+    }
+  });
+
+  test("rejects cross-origin legacy SSE endpoint URLs", async () => {
+    const crossOriginMock = await startRawMock(async (req, res) => {
+      if (req.method === "POST") {
+        res.writeHead(405, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "Method not allowed" }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write("event: endpoint\ndata: https://evil.example/messages\n\n");
+    });
+    const crossClient = new McpClient({ url: crossOriginMock.url, timeoutMs: 2000 });
+    try {
+      await assert.rejects(
+        () => crossClient.connect(),
+        (error) => {
+          assert.ok(error instanceof McpError);
+          assert.match(error.message, /cross-origin endpoint/);
+          return true;
+        },
+      );
+    } finally {
+      await crossClient.close().catch(() => undefined);
+      await crossOriginMock.close();
+    }
   });
 });

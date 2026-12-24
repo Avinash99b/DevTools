@@ -28,6 +28,7 @@ import {
   McpSessionExpiredError,
   normalizeMcpUrl,
   parseHeadersJson,
+  redactMcpUrl,
   type JsonObject,
   type McpAuthConfig,
   type McpCallResponse,
@@ -235,6 +236,19 @@ function ContentItemView({ item, index }: { item: unknown; index: number }) {
                 objectFit: "contain",
               }}
             />
+          </div>
+        );
+      }
+    }
+    if (mimeType.startsWith("audio/")) {
+      const src = makeDataUrl(mimeType, resource.blob);
+      if (src) {
+        return (
+          <div style={cardStyle}>
+            <div style={contentHeaderStyle}>
+              resource audio <span>{mimeType}</span>
+            </div>
+            <audio controls src={src} style={{ width: "100%" }} />
           </div>
         );
       }
@@ -539,12 +553,12 @@ function McpClientTool() {
   }, []);
 
   useEffect(() => {
-    if (!callResult || !isMobile) return;
+    if (!callResult) return;
     const reduceMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
     window.requestAnimationFrame(() => {
       resultRef.current?.scrollIntoView({ behavior: reduceMotion ? "auto" : "smooth", block: "nearest" });
     });
-  }, [callResult, resultKey, isMobile]);
+  }, [callResult, resultKey]);
 
   function scrollToDetail() {
     if (!isMobile) return;
@@ -775,12 +789,34 @@ function McpClientTool() {
     clearToolSelection();
 
     let client: McpClient;
+    const displayUrl = redactMcpUrl(url);
     try {
       client = new McpClient({
         url,
         auth,
         extraHeaders,
         timeoutMs: 60_000,
+        onConnectionLost: (reason) => {
+          if (epoch !== epochRef.current || !clientRef.current) return;
+          epochRef.current += 1;
+          callSeqRef.current += 1;
+          setConnectionStatus("disconnected");
+          setConnectionExpanded(true);
+          setConnectedUrl("");
+          setTransport(null);
+          setProtocolVersion("");
+          setServerInfo(undefined);
+          setServerInstructions("");
+          setTools([]);
+          setToolsError("");
+          setToolsLoading(false);
+          setToolFilter("");
+          clearToolSelection();
+          setIsCalling(false);
+          setConnectionError(`Connection lost: ${reason}`);
+          setNotice("");
+          log("error", `Connection lost: ${reason}`);
+        },
       });
     } catch (error) {
       setConnectionStatus("disconnected");
@@ -788,7 +824,7 @@ function McpClientTool() {
       return;
     }
     clientRef.current = client;
-    log("info", `Connecting to ${url}...`);
+    log("info", `Connecting to ${displayUrl}...`);
 
     try {
       const init = await client.connect();
@@ -798,7 +834,7 @@ function McpClientTool() {
       }
       setConnectionStatus("connected");
       setConnectionExpanded(!isMobile);
-      setConnectedUrl(url);
+      setConnectedUrl(displayUrl);
       applyClientMeta(client);
       const infoName =
         init.serverInfo && isRecord(init.serverInfo) && typeof init.serverInfo.name === "string"
@@ -851,6 +887,7 @@ function McpClientTool() {
     setIsCalling(false);
     setConnectionError("");
     setNotice("");
+    setShowSecrets(false);
     log("info", "Disconnected.");
   }
 
@@ -958,6 +995,9 @@ function McpClientTool() {
       setCallResult(response);
       setResultToolName(toolName);
       setResultKey((previous) => previous + 1);
+      setNotice(
+        `Tool "${toolName}" ${response.result.isError ? "reported an error" : "completed"} in ${formatDuration(response.latencyMs)}.`,
+      );
       log(
         response.result.isError ? "warn" : "success",
         `${toolName} returned ${response.result.isError ? "a tool error" : "a result"} in ${formatDuration(response.latencyMs)}.`,
@@ -970,6 +1010,8 @@ function McpClientTool() {
           await client.connect();
           if (seq !== callSeqRef.current || epoch !== epochRef.current) return;
           applyClientMeta(client);
+          await loadToolsForClient(client, epoch, false);
+          if (seq !== callSeqRef.current || epoch !== epochRef.current) return;
           const message =
             "The MCP session expired and a new session was opened. Review the arguments and send the call again.";
           setCallError(message);
@@ -1042,7 +1084,7 @@ function McpClientTool() {
     padding: "var(--dt-space-2) var(--dt-space-3)",
     backgroundColor: "rgba(239, 68, 68, 0.1)",
     border: "1px solid var(--dt-accent-error)",
-    color: "#fca5a5",
+    color: "var(--dt-accent-error)",
     borderRadius: "var(--dt-radius-md)",
     fontSize: "var(--dt-text-xs)",
     lineHeight: "var(--dt-leading-normal)",
@@ -2525,9 +2567,9 @@ function McpClientTool() {
                     entry.level === "success"
                       ? "var(--dt-accent-success)"
                       : entry.level === "error"
-                        ? "#fca5a5"
+                        ? "var(--dt-accent-error)"
                         : entry.level === "warn"
-                          ? "#fbbf24"
+                          ? "var(--dt-accent-warning)"
                           : "var(--dt-text-tertiary)",
                 }}
               >

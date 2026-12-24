@@ -32,6 +32,8 @@ export interface McpClientOptions {
   protocolVersion?: string;
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
+  /** Called when an established legacy SSE stream drops unexpectedly. */
+  onConnectionLost?: (reason: string) => void;
 }
 
 export interface McpTool {
@@ -161,6 +163,22 @@ export function normalizeMcpUrl(input: string): string {
   return url.toString();
 }
 
+/** Redacts token-like query parameters before a URL is logged or displayed. */
+export function redactMcpUrl(input: string): string {
+  try {
+    const url = new URL(input);
+    for (const name of Array.from(url.searchParams.keys())) {
+      if (/(token|key|secret|auth|password|passwd|signature|sig)/i.test(name)) {
+        url.searchParams.set(name, "REDACTED");
+      }
+    }
+    url.hash = "";
+    return url.toString();
+  } catch {
+    return input.replace(/([?&](?:token|key|secret|auth|password|passwd|signature|sig)=)[^&]*/gi, "$1REDACTED");
+  }
+}
+
 function validateHeaderValue(name: string, value: string): void {
   try {
     const probe = new Headers();
@@ -258,21 +276,41 @@ export class SseEventParser {
 
   feed(chunk: string): SseEvent[] {
     if (!chunk) return [];
-    this.buffer += chunk.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+    this.buffer += chunk;
     const events: SseEvent[] = [];
-    let newlineIndex = this.buffer.indexOf("\n");
-    while (newlineIndex !== -1) {
-      const line = this.buffer.slice(0, newlineIndex);
-      this.buffer = this.buffer.slice(newlineIndex + 1);
+    for (;;) {
+      let lineEndIndex = -1;
+      let lineEndLength = 0;
+      for (let index = 0; index < this.buffer.length; index += 1) {
+        const char = this.buffer[index];
+        if (char === "\n") {
+          lineEndIndex = index;
+          lineEndLength = 1;
+          break;
+        }
+        if (char === "\r") {
+          // A trailing CR may be the first half of a CRLF split across chunks.
+          if (index === this.buffer.length - 1) break;
+          lineEndIndex = index;
+          lineEndLength = this.buffer[index + 1] === "\n" ? 2 : 1;
+          break;
+        }
+      }
+      if (lineEndIndex === -1) break;
+      const line = this.buffer.slice(0, lineEndIndex);
+      this.buffer = this.buffer.slice(lineEndIndex + lineEndLength);
       this.processLine(line, events);
-      newlineIndex = this.buffer.indexOf("\n");
     }
     return events;
   }
 
   end(): SseEvent[] {
     const events: SseEvent[] = [];
-    if (this.buffer.length > 0) {
+    if (this.buffer.endsWith("\r")) {
+      const line = this.buffer.slice(0, -1);
+      this.buffer = "";
+      this.processLine(line, events);
+    } else if (this.buffer.length > 0) {
       const line = this.buffer;
       this.buffer = "";
       this.processLine(line, events);
@@ -443,6 +481,7 @@ export class McpClient {
   private readonly requestedProtocolVersion: string;
   private readonly timeoutMs: number;
   private readonly fetchImpl: typeof fetch;
+  private readonly onConnectionLost: ((reason: string) => void) | undefined;
 
   private nextId = 1;
   private transportMode: McpTransport = "streamable-http";
@@ -473,6 +512,7 @@ export class McpClient {
         : DEFAULT_TIMEOUT_MS;
     const fetchFn = options.fetchImpl ?? ((input: RequestInfo | URL, init?: RequestInit) => fetch(input, init));
     this.fetchImpl = fetchFn;
+    this.onConnectionLost = options.onConnectionLost;
 
     // Validate auth headers up front so invalid credentials fail before any request.
     buildAuthHeaders(this.auth);
@@ -524,11 +564,17 @@ export class McpClient {
           this.connected = true;
           return result;
         } catch (legacyError) {
-          const legacyMessage = this.asError(legacyError).message;
+          const legacyFailure = this.asError(legacyError);
           this.cleanupLegacy();
           this.resetProtocolState();
+          if (legacyFailure instanceof McpError && legacyFailure.code === "ABORTED") {
+            throw new McpError("Request cancelled.", { code: "ABORTED" });
+          }
+          if (legacyFailure instanceof McpError && legacyFailure.code === "TIMEOUT") {
+            throw legacyFailure;
+          }
           throw new McpError(
-            `Could not connect using Streamable HTTP (${primaryError.message}) or legacy SSE (${legacyMessage}).`,
+            `Could not connect using Streamable HTTP (${primaryError.message}) or legacy SSE (${legacyFailure.message}).`,
           );
         }
       }
@@ -1033,6 +1079,8 @@ export class McpClient {
     this.legacyAbort = controller;
     this.legacyClosed = false;
     this.legacyEndpointUrl = undefined;
+    // Make the handshake GET abortable while waiting for response headers.
+    this.activeControllers.add(controller);
 
     const headers = this.buildHeaders({ post: false });
     headers.set("Accept", "text/event-stream");
@@ -1051,6 +1099,8 @@ export class McpClient {
       });
     } catch (error) {
       clearTimeout(headerTimer);
+      this.activeControllers.delete(controller);
+      this.legacyClosed = true;
       if (headerTimedOut) {
         throw new McpError(`Request timed out after ${formatSeconds(this.timeoutMs)}s.`, {
           code: "TIMEOUT",
@@ -1062,10 +1112,14 @@ export class McpClient {
     }
 
     if (!response.ok) {
+      this.activeControllers.delete(controller);
+      this.legacyClosed = true;
       throw await this.httpError(response, {});
     }
     const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
     if (!contentType.includes("text/event-stream")) {
+      this.activeControllers.delete(controller);
+      this.legacyClosed = true;
       try {
         await response.body?.cancel();
       } catch {
@@ -1075,11 +1129,17 @@ export class McpClient {
         `Legacy SSE endpoint did not return an event stream (content-type: ${contentType || "unknown"}).`,
       );
     }
-    if (!response.body) throw new McpError("Legacy SSE response has no body.");
+    if (!response.body) {
+      this.activeControllers.delete(controller);
+      this.legacyClosed = true;
+      throw new McpError("Legacy SSE response has no body.");
+    }
 
     const endpointPromise = new Promise<string>((resolve, reject) => {
       this.legacyEndpointWaiter = { resolve, reject };
     });
+    // The waiter path now owns cancellation of the open SSE stream.
+    this.activeControllers.delete(controller);
 
     void this.pumpLegacyStream(response, controller.signal)
       .then(() => {
@@ -1157,6 +1217,15 @@ export class McpClient {
           const waiter = this.legacyEndpointWaiter;
           this.legacyEndpointWaiter = null;
           waiter?.reject(new McpError("Legacy SSE server sent a non-HTTP endpoint URL."));
+          return;
+        }
+        const origin = new URL(this.url).origin;
+        if (resolved.origin !== origin) {
+          const waiter = this.legacyEndpointWaiter;
+          this.legacyEndpointWaiter = null;
+          waiter?.reject(
+            new McpError("Legacy SSE server sent a cross-origin endpoint URL, which is not allowed."),
+          );
           return;
         }
         const endpointUrl = resolved.toString();
@@ -1244,7 +1313,17 @@ export class McpClient {
       clearTimeout(entry.timer);
       entry.reject(error);
     }
-    if (this.transportMode === "sse") this.connected = false;
+    if (this.transportMode === "sse") {
+      const wasConnected = this.connected;
+      this.connected = false;
+      if (wasConnected) {
+        try {
+          this.onConnectionLost?.(error.message);
+        } catch {
+          /* a broken listener must not prevent cleanup */
+        }
+      }
+    }
   }
 
   private async requestOverLegacySse(
